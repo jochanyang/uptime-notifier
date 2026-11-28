@@ -105,6 +105,8 @@ GitHub Actions가 멈추거나, 워크플로가 비활성화되거나, 시크릿
 | `Telegram send failed: HTTP 400: chat not found` | 채팅 ID 오류, 또는 봇에 먼저 메시지를 보내지 않음 / 그룹에서 봇이 빠짐 |
 | `Telegram send failed: HTTP 403: bot was blocked` | 1:1 채팅에서 봇을 차단함 |
 | 대상은 정상인데 계속 `DOWN` | 서버 방화벽·WAF(Cloudflare 등)가 GitHub 러너 IP(해외 데이터센터)를 차단하는지 확인. 헬스체크 경로만 허용하거나 인증 헤더로 통과시키기 |
+| `unexpected status 429` / `rate limited` | 대상 서버가 요청을 제한함. 기본(`treat_429_as: "up"`)으론 장애로 안 봄. [429 처리](configuration.md#429-요청-너무-많음-처리) 참고 |
+| 로그에 `]`, `{` 같은 문자까지 `***`로 보임 | `TARGETS_JSON`을 여러 줄로 등록하면 GitHub이 줄마다 마스킹함. `jq -c`로 한 줄로 압축해 다시 등록 |
 | `HEAD` 요청만 실패(405) | 서버가 HEAD를 지원하지 않음 → `GET` 사용 |
 | 응답 시간이 예상보다 김 | GitHub 러너는 주로 미국에 있어서 한국 서버까지 왕복 지연이 큼. `max_response_ms`는 여유 있게 |
 | 알림이 전혀 안 옴 | Actions 탭에서 실행 여부 확인, 워크플로 비활성화 여부 확인, `send_test_message`로 테스트 |

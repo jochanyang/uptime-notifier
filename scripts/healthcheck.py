@@ -51,6 +51,7 @@ DEFAULTS: dict[str, Any] = {
     "alert_after": 1,
     "reminder_minutes": 0,
     "show_url": True,
+    "treat_429_as": "up",
     "enabled": True,
 }
 TELEGRAM_MAX_LEN = 4000
@@ -156,6 +157,7 @@ class Target:
     alert_after: int
     reminder_minutes: int
     show_url: bool
+    treat_429_as: str = "up"
     key: str = ""
 
     def full_url(self) -> str:
@@ -285,7 +287,15 @@ def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> T
         alert_after=_as_int(merged.get("alert_after"), "alert_after", name, 1),
         reminder_minutes=_as_int(merged.get("reminder_minutes"), "reminder_minutes", name),
         show_url=bool(merged.get("show_url", True)),
+        treat_429_as=_treat_429(merged.get("treat_429_as"), name),
     )
+
+
+def _treat_429(value: Any, name: str) -> str:
+    v = str(value if value is not None else "up").strip().lower()
+    if v not in ("up", "down"):
+        raise ConfigError(f"target '{name}': treat_429_as must be \"up\" or \"down\"")
+    return v
 
 
 def load_targets(raw_text: str, key_secret: str) -> list[Target]:
@@ -354,6 +364,8 @@ class Result:
     elapsed_ms: int | None = None
     error: str = ""  # may contain sensitive details: only goes to Telegram
     attempts: int = 0
+    rate_limited: bool = False  # final answer was 429 Too Many Requests
+    retry_after: float | None = None  # seconds, from the Retry-After header
 
 
 def _status_ok(status: int, ranges: list[tuple[int, int]]) -> bool:
@@ -377,6 +389,7 @@ def check_once(t: Target, user_agent: str) -> Result:
     start = time.monotonic()
     status: int | None = None
     body = b""
+    retry_after: float | None = None
     try:
         with opener.open(req, timeout=t.timeout) as resp:
             status = resp.status
@@ -384,6 +397,8 @@ def check_once(t: Target, user_agent: str) -> Result:
                 body = resp.read(2 * 1024 * 1024)
     except urllib.error.HTTPError as exc:  # non-2xx: still a valid HTTP response
         status = exc.code
+        if status == 429:
+            retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
         if t.expected_body_contains is not None:
             try:
                 body = exc.read(2 * 1024 * 1024)
@@ -400,6 +415,11 @@ def check_once(t: Target, user_agent: str) -> Result:
         return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
 
     elapsed = _ms(start)
+    if status == 429 and not _status_ok(status, t.expected_status):
+        # The server is alive but throttling us. Whether that counts as up is
+        # decided in check() after retries.
+        return Result(t, False, status, elapsed, "rate limited (HTTP 429)",
+                      rate_limited=True, retry_after=retry_after)
     if not _status_ok(status, t.expected_status):
         return Result(t, False, status, elapsed, f"unexpected status {status}")
     if t.expected_body_contains is not None:
@@ -415,6 +435,23 @@ def _ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
+MAX_RETRY_AFTER = 30.0  # seconds; keeps a run short even if a server asks for more
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(value)
+        return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
 def check(t: Target, user_agent: str) -> Result:
     result = Result(t, False)
     for attempt in range(1, t.retries + 2):
@@ -423,7 +460,13 @@ def check(t: Target, user_agent: str) -> Result:
         if result.ok:
             return result
         if attempt <= t.retries:
-            time.sleep(t.retry_delay)
+            delay = t.retry_delay
+            if result.rate_limited and result.retry_after is not None:
+                delay = max(delay, min(result.retry_after, MAX_RETRY_AFTER))
+            time.sleep(delay)
+    if result.rate_limited and t.treat_429_as == "up":
+        # Still 429 after retries: the service answered, it is just throttling.
+        result.ok = True
     return result
 
 
@@ -554,7 +597,9 @@ def _target_label(t: Target) -> str:
 def _status_text(r: Result) -> str:
     if r.status is not None:
         text = f"http code : {r.status}"
-        if not r.ok and r.error and not r.error.startswith("unexpected status"):
+        if r.ok and r.rate_limited:
+            text += " (rate limited)"
+        elif not r.ok and r.error and not r.error.startswith("unexpected status") and not r.rate_limited:
             text += f" ({html.escape(r.error)})"  # e.g. body check or slow response
         return text
     return f"오류 : {html.escape(r.error or 'unknown')}"
@@ -691,7 +736,7 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
         return
     lines = ["## Health check", "", "| Target | Result | HTTP | Time | Attempts |", "|---|---|---|---|---|"]
     for r in results:
-        icon = "✅" if r.ok else "❌"
+        icon = ("⚠️ 429" if r.rate_limited else "✅") if r.ok else "❌"
         lines.append(
             f"| {r.target.name} | {icon} | {r.status if r.status is not None else '-'} | "
             f"{r.elapsed_ms if r.elapsed_ms is not None else '-'}ms | {r.attempts} |"
@@ -733,7 +778,8 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
             "status_code": r.status,
             "response_ms": r.elapsed_ms,
             "attempts": r.attempts,
-            "error": r.error or None,
+            "error": (r.error or None) if not r.ok else None,
+            "rate_limited": r.rate_limited,
             "state": s.get("status", "up"),
             "consecutive_failures": int(s.get("fail_count", 0)),
             "down_since": _iso(s.get("down_since")),
@@ -869,7 +915,9 @@ def main(argv: list[str] | None = None) -> int:
         results = list(pool.map(lambda t: check(t, ua), targets))
 
     for r in results:
-        if r.ok:
+        if r.ok and r.rate_limited:
+            log(f"  [UP]   {r.target.name}: HTTP 429 rate limited, counted as up (attempts: {r.attempts})")
+        elif r.ok:
             log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts})")
         else:
             # Error details may include hostnames; REDACT removes known values.
