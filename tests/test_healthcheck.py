@@ -68,6 +68,12 @@ class Base(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
 
+    def setUp(self):
+        # Keep the daily summary out of unrelated tests (it depends on the wall clock).
+        patcher = mock.patch.dict(os.environ, {"SUMMARY_HOURS": "off"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def targets(self, items, defaults=None):
         cfg = {"defaults": {"retries": 0, "retry_delay": 0, **(defaults or {})}, "targets": items}
         return hc.load_targets(json.dumps(cfg), "secret")
@@ -156,9 +162,13 @@ class CheckTests(Base):
     def test_redirects(self):
         t = self.targets([{"name": "r", "url": self.base + "/redirect", "expected_status": [200]}])[0]
         self.assertTrue(hc.check(t, "ua").ok)
-        t = self.targets([{"name": "r", "url": self.base + "/redirect", "expected_status": [302],
+        t = self.targets([{"name": "r", "url": self.base + "/redirect", "expected_status": [301, 302, 307, 308],
                            "follow_redirects": False}])[0]
-        self.assertTrue(hc.check(t, "ua").ok)
+        with mock.patch.object(Handler, "last_request", {}):
+            r = hc.check(t, "ua")
+            self.assertEqual(Handler.last_request["path"], "/redirect")  # /ok was never requested
+        self.assertTrue(r.ok)
+        self.assertEqual(r.status, 302)
 
 
 class RateLimitTests(Base):
@@ -209,6 +219,74 @@ class RateLimitTests(Base):
     def test_invalid_option(self):
         with self.assertRaises(hc.ConfigError):
             hc.load_targets(json.dumps([{"name": "a", "url": "https://x.io", "treat_429_as": "maybe"}]), "")
+
+
+class SummaryTests(Base):
+    # 2026-11-28 00:07:00 UTC == 09:07 KST
+    T9 = 1795824420
+
+    def test_parse_hours(self):
+        self.assertEqual(hc.parse_summary_hours(None), [9, 17])
+        self.assertEqual(hc.parse_summary_hours(""), [9, 17])
+        self.assertEqual(hc.parse_summary_hours("18, 8,8"), [8, 18])
+        self.assertEqual(hc.parse_summary_hours("off"), [])
+        for bad in ("25", "nine", "-1"):
+            with self.assertRaises(hc.ConfigError):
+                hc.parse_summary_hours(bad)
+
+    def test_due_slot_once_per_slot_with_window(self):
+        state = {"version": 1, "targets": {}}
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            self.assertEqual(hc.due_summary_slot(state, self.T9, [9, 17]), "2026-11-28 09")
+            hc.mark_summary_sent(state, "2026-11-28 09")
+            self.assertIsNone(hc.due_summary_slot(state, self.T9 + 3600, [9, 17]))   # 10:07, already sent
+            self.assertIsNone(hc.due_summary_slot(state, self.T9 - 3600, [9, 17]))   # 08:07
+            fresh = {"version": 1, "targets": {}}
+            self.assertEqual(hc.due_summary_slot(fresh, self.T9 + 5400, [9]), "2026-11-28 09")  # delayed to 10:37
+            self.assertIsNone(hc.due_summary_slot(fresh, self.T9 + 7200, [9]))        # 11:07: window passed
+            self.assertEqual(hc.due_summary_slot(fresh, self.T9 + 8 * 3600, [9, 17]), "2026-11-28 17")
+            # Window crossing midnight: 23h slot seen at 00:30 next day
+            self.assertEqual(hc.due_summary_slot(fresh, self.T9 + 15 * 3600 + 1380, [23]), "2026-11-28 23")
+
+    def test_summary_message(self):
+        a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            ok = hc.build_summary([hc.Result(a, True, 200, 182, "", 1), hc.Result(b, True, 429, 10, "", 3,
+                                                                                 rate_limited=True)], self.T9)
+            bad = hc.build_summary([hc.Result(a, True, 200, 182, "", 1),
+                                    hc.Result(b, False, None, 15000, "timeout after 15s", 3)], self.T9)
+        self.assertEqual(ok, ["✅ 헬스체크 정상 (2/2)\n• 확인 시각: 2026-11-28 09:07:00\n\n"
+                              "1) ✅ URL: https://a.example/\n   http code : 200 · 182ms\n"
+                              "2) ✅ URL: https://b.example/\n   http code : 429 (rate limited)"])
+        self.assertEqual(bad[0].splitlines()[0], "⚠️ 헬스체크 상태: 비정상 1건 (1/2 정상)")
+        self.assertIn("2) 💀 URL: https://b.example/\n   오류 : timeout after 15s", bad[0])
+
+    def _run_main(self, d, extra_env, argv=()):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42", **extra_env}
+        with mock.patch.dict(os.environ, env), mock.patch.object(hc, "send_telegram") as tg, \
+                mock.patch.object(hc.time, "time", return_value=self.T9), mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json"), *argv]), 0)
+        return [c.args[2] for c in tg.call_args_list]
+
+    def test_main_scheduled_summary_sent_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"SUMMARY_HOURS": "9,17", "ALERT_TIMEZONE": "Asia/Seoul"}
+            first = self._run_main(d, env)
+            self.assertEqual(len(first), 1)
+            self.assertTrue(first[0].startswith("✅ 헬스체크 정상 (1/1)"))
+            self.assertEqual(self._run_main(d, env), [])  # same slot: not again
+
+    def test_main_manual_summary_always(self):
+        with tempfile.TemporaryDirectory() as d:
+            msgs = self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("헬스체크 정상 (1/1)", msgs[0])
+            self.assertEqual(len(self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])), 1)
+
+    def test_main_no_summary_outside_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self._run_main(d, {"SUMMARY_HOURS": "13"}), [])
 
 
 class StateTests(Base):
