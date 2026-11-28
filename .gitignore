@@ -1,0 +1,10 @@
+# Real target lists and credentials must never be committed (this repo is public).
+targets.json
+targets.*.json
+!examples/targets.example.json
+.env
+.env.*
+# Local state written by scripts/healthcheck.py
+.state/
+__pycache__/
+*.pyc

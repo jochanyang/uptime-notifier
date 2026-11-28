@@ -1,0 +1,280 @@
+# 설정 레퍼런스 (`TARGETS_JSON`)
+
+## 형식
+
+두 가지 형식 중 하나를 씁니다.
+
+**1) 대상 리스트만**
+
+```json
+[
+  { "name": "web", "url": "https://example.com" },
+  { "name": "api", "url": "https://api.example.com/health" }
+]
+```
+
+**2) 공통 기본값 + 대상 리스트** (대상이 많을 때 권장)
+
+```json
+{
+  "defaults": { "timeout": 15, "retries": 2, "alert_after": 1 },
+  "targets": [
+    { "name": "web", "url": "https://example.com" },
+    { "name": "api", "url": "https://api.example.com/health", "timeout": 5 }
+  ]
+}
+```
+
+값 우선순위는 **대상별 값 > `defaults` > 내장 기본값**입니다. `headers`는 덮어쓰지 않고 합쳐집니다(같은 키는 대상 쪽이 우선).
+`json` / `form` / `body`는 `defaults`에 둘 수 없고 대상마다 지정합니다.
+
+## 필드
+
+### 요청
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `name` | `target-N` | 알림·로그에 표시될 이름. **중복 불가**. 공개 로그에 찍히므로 중립적인 이름 권장 |
+| `url` | (필수) | `http://` 또는 `https://`로 시작 |
+| `method` | `GET` | `HEAD`, `GET`, `POST` (그 외 `PUT`, `PATCH`, `DELETE`, `OPTIONS`) |
+| `params` | | 쿼리 파라미터 객체. URL에 이미 있는 쿼리 뒤에 붙음. 값에 배열을 주면 `?a=1&a=2` |
+| `headers` | | 요청 헤더 객체. 인증 토큰 등 |
+| `json` | | JSON 바디. `Content-Type: application/json` 자동 설정 |
+| `form` | | 폼 바디 객체. `application/x-www-form-urlencoded` 자동 설정 |
+| `body` | | 원문 문자열 바디. 필요하면 `headers`에 `Content-Type` 지정 |
+| `timeout` | `15` | 요청당 타임아웃(초) |
+| `follow_redirects` | `true` | `false`면 3xx 응답을 그대로 결과로 봄 |
+| `verify_ssl` | `true` | `false`면 인증서 검증 생략 (자체 서명 인증서용. 권장하지 않음) |
+| `enabled` | `true` | `false`면 건너뜀 (지우지 않고 잠시 끄기) |
+
+`json` / `form` / `body`는 하나만 쓸 수 있고, `HEAD`·`GET`에는 쓸 수 없습니다(파라미터는 `params`로).
+User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 `User-Agent`로 바꿀 수 있습니다.
+
+### 성공 조건
+
+아래 조건을 **모두** 만족해야 정상으로 판단합니다.
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `expected_status` | `["200-399"]` | 정상으로 볼 상태 코드. `200`, `"2xx"`, `"200-299"` 또는 이들의 배열 |
+| `expected_body_contains` | | 응답 본문에 이 문자열이 있어야 정상 (`HEAD` 불가, 앞 2MB만 검사) |
+| `max_response_ms` | | 응답이 이보다 느리면 장애로 판단 |
+
+> 💡 `expected_status` 기본값에 3xx가 포함된 건 `follow_redirects: false`일 때를 위한 것입니다. 리다이렉트를 따라가면 최종 응답 코드로 판단합니다.
+
+### 재시도와 알림
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `retries` | `2` | 한 번 실행 안에서 실패 시 재시도 횟수 (총 시도 = `retries + 1`) |
+| `retry_delay` | `3` | 재시도 간격(초) |
+| `alert_after` | `1` | **연속 몇 번의 실행**에서 실패해야 장애 알림을 보낼지. 1시간 주기라서 `2`면 약 2시간 연속 장애 후에야 알림이 오므로, 기본값 `1`을 권장 |
+| `reminder_minutes` | `0` | 장애가 계속되면 몇 분마다 재알림할지. `0`은 재알림 없음. 실행할 때만 판단하므로 1시간 주기에선 `60`의 배수로 (예: `180`이면 3시간마다). 스케줄 지연을 감안해 최대 5분 일찍 와도 보냄 |
+| `show_url` | `true` | 텔레그램 알림에 전체 URL(파라미터 포함)을 표시. `false`면 URL 대신 `name`을 표시. 어느 쪽이든 Actions 로그에는 URL이 안 찍힘 |
+
+`retries`와 `alert_after`의 차이:
+- `retries`는 **같은 실행 안에서** 몇 초 간격으로 다시 시도합니다. 순간적인 네트워크 끊김을 걸러냅니다.
+- `alert_after`는 **여러 번의 실행(1시간 간격)** 에 걸쳐 연속 실패해야 알립니다. 배포 중 잠깐 내려가는 경우 등을 걸러냅니다.
+
+## 알림 동작
+
+| 이전 상태 | 이번 결과 | 알림 |
+|---|---|---|
+| 정상 | 실패 (연속 `alert_after`회 도달) | 💀 헬스체크 비정상 감지! |
+| 장애 | 실패 | 없음 (`reminder_minutes` 경과 시 ⚠️ 헬스체크 비정상 지속!) |
+| 장애 | 성공 | ✅ 헬스체크 정상 복구! |
+| 정상 | 성공 | 없음 |
+
+대상마다 메시지를 따로 보냅니다.
+텔레그램 전송이 실패하면 상태를 저장하지 않고 워크플로를 실패 처리하므로, 다음 실행에서 같은 알림을 다시 시도합니다. (워크플로 실패 시 GitHub이 메일로도 알려줍니다.)
+
+대상의 `name`, `method`, `url` 중 하나를 바꾸면 새 대상으로 취급되어 상태가 초기화됩니다. 설정에서 지운 대상의 상태는 자동으로 정리됩니다.
+
+## 알림 메시지 형식
+
+시각은 `ALERT_TIMEZONE`(기본 `Asia/Seoul`, 즉 KST) 기준 `YYYY-MM-DD HH:MM:SS`입니다.
+
+**장애 감지**
+
+```
+💀 헬스체크 비정상 감지!
+• URL: https://api.example.com/health
+• http code : 503
+• 발생 시각: 2026-11-28 10:30:25
+```
+
+**장애 지속** (`reminder_minutes`를 설정한 경우)
+
+```
+⚠️ 헬스체크 비정상 지속!
+• URL: https://api.example.com/health
+• http code : 503
+• 발생 시각: 2026-11-28 10:30:25
+• 지속 시간: 3시간
+```
+
+**복구**
+
+```
+✅ 헬스체크 정상 복구!
+• URL: https://api.example.com/health
+• http code : 200
+• 복구 시각: 2026-11-28 12:30:25
+• 장애 시간: 2시간
+```
+
+- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `• http code` 대신 `• 오류 : timeout after 15s`처럼 원인을 표시합니다.
+- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `• http code : 200 (expected text not found in response body)`
+- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다.
+- `발생 시각`은 처음 실패가 감지된 실행 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
+
+## 결과 리포트 API
+
+텔레그램 알림과 별개로, **매 실행마다 모든 대상의 성공/실패 기록**을 지정한 API로 보냅니다. 가용성 이력을 DB나 대시보드에 남길 때 씁니다.
+
+### 설정
+
+| 이름 | 종류 | 설명 |
+|---|---|---|
+| `REPORT_URL` | Secret | 기록을 받을 API 주소. 비어 있으면 리포트 기능이 꺼짐 |
+| `REPORT_HEADERS` | Secret | 붙일 헤더 JSON 객체. 예: `{"Authorization":"Bearer xxx"}`, `{"X-Api-Key":"xxx"}` |
+| `REPORT_MODE` | Variable | 언제 보낼지. 기본 `always` (보통 설정할 필요 없음) |
+
+`REPORT_MODE` 값:
+
+| 값 | 보내는 때 |
+|---|---|
+| `always` (기본) | 매 실행마다, 성공·실패 모두 |
+| `on_failure` | 실패한 대상이 하나라도 있을 때, 그리고 복구된 실행 한 번 더 |
+| `on_change` | 장애·복구·재알림처럼 상태가 바뀌어 텔레그램 알림이 나간 실행만 |
+
+### 요청 형식
+
+`POST REPORT_URL`, `Content-Type: application/json`, 타임아웃 15초, 실패 시 최대 3번 시도(4xx는 재시도 안 함).
+
+```json
+{
+  "source": "uptime-notifier",
+  "checked_at": "2026-11-28T03:07:12Z",
+  "run_url": "https://github.com/<owner>/<repo>/actions/runs/123456789",
+  "summary": { "total": 2, "up": 1, "down": 1 },
+  "results": [
+    {
+      "name": "web",
+      "method": "HEAD",
+      "url": "https://www.example.com",
+      "ok": true,
+      "status_code": 200,
+      "response_ms": 182,
+      "attempts": 1,
+      "error": null,
+      "state": "up",
+      "consecutive_failures": 0,
+      "down_since": null,
+      "event": null
+    },
+    {
+      "name": "api",
+      "method": "GET",
+      "url": "https://api.example.com/health",
+      "ok": false,
+      "status_code": 503,
+      "response_ms": 95,
+      "attempts": 3,
+      "error": "unexpected status 503",
+      "state": "down",
+      "consecutive_failures": 1,
+      "down_since": "2026-11-28T03:07:12Z",
+      "event": "down"
+    }
+  ]
+}
+```
+
+| 필드 | 설명 |
+|---|---|
+| `checked_at`, `down_since` | UTC, ISO 8601 |
+| `ok` | 이번 체크 성공 여부 |
+| `status_code` | 응답 코드. 연결 실패·타임아웃이면 `null` |
+| `error` | 실패 이유. 성공이면 `null` |
+| `state` | 알림 기준 상태 `up` / `down` (`alert_after` 반영) |
+| `consecutive_failures` | 연속 실패한 실행 횟수 |
+| `event` | 이번 실행에서 보낸 알림 종류 `down` / `still_down` / `recovered`, 없으면 `null` |
+
+- `url`은 쿼리 파라미터를 붙이기 전의 원래 주소입니다. 헤더·바디는 보내지 않습니다.
+- 리포트 API 호출이 실패해도 텔레그램 알림은 그대로 나가고 워크플로도 실패하지 않습니다(로그에 경고만 남음).
+- 받는 API는 2xx로 응답하면 됩니다. 응답 본문은 보지 않습니다.
+- 로컬에서 `--dry-run`으로 실행하면 보낼 페이로드를 출력만 합니다.
+
+## 예시
+
+### HEAD로 가볍게
+
+```json
+{ "name": "web", "url": "https://www.example.com", "method": "HEAD" }
+```
+
+일부 서버는 HEAD를 지원하지 않아 405를 돌려줍니다. 그럴 땐 GET을 쓰세요.
+
+### GET + 쿼리 파라미터 + 본문 확인
+
+```json
+{
+  "name": "api",
+  "url": "https://api.example.com/health",
+  "params": { "deep": "true", "region": ["kr", "jp"] },
+  "expected_status": [200],
+  "expected_body_contains": "\"status\":\"ok\"",
+  "max_response_ms": 2000
+}
+```
+
+실제 요청: `GET https://api.example.com/health?deep=true&region=kr&region=jp`
+
+### POST + 인증 헤더 + JSON 바디
+
+```json
+{
+  "name": "ping-api",
+  "url": "https://api.example.com/v1/ping",
+  "method": "POST",
+  "headers": { "Authorization": "Bearer xxxxx" },
+  "json": { "source": "uptime-notifier" },
+  "expected_status": ["200-204"]
+}
+```
+
+### POST + 폼 데이터
+
+```json
+{
+  "name": "legacy",
+  "url": "https://legacy.example.com/check",
+  "method": "POST",
+  "form": { "mode": "ping" }
+}
+```
+
+### 원문 바디 (XML 등)
+
+```json
+{
+  "name": "soap",
+  "url": "https://soap.example.com/service",
+  "method": "POST",
+  "headers": { "Content-Type": "text/xml; charset=utf-8" },
+  "body": "<Envelope><Body><Ping/></Body></Envelope>"
+}
+```
+
+### 404가 정상인 경우 / 리다이렉트 자체를 확인
+
+```json
+{ "name": "old-path", "url": "https://example.com/old", "follow_redirects": false, "expected_status": [301] }
+```
+
+## 제한
+
+- GitHub 시크릿 하나는 최대 48KB입니다. 대상 수백 개 정도는 충분합니다.
+- 체크는 최대 8개씩 병렬로 실행됩니다(`CHECK_WORKERS` 환경 변수로 조정).
+- 헤더 값, 파라미터 값, 바디 값 중 4자 이상인 것은 로그 마스킹 대상으로 등록됩니다. `true` 같은 흔한 값이 로그에서 `***`로 보일 수 있는데 정상입니다.

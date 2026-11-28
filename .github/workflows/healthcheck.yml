@@ -1,0 +1,106 @@
+name: Health Check
+
+on:
+  schedule:
+    # Every hour at minute 7 (UTC). Offset from :00 because the top of the
+    # hour is when GitHub's scheduler is busiest and most likely to delay runs.
+    - cron: "7 * * * *"
+    # Weekly keepalive: prevents GitHub from auto-disabling this scheduled
+    # workflow after 60 days without repository activity. Keep in sync with
+    # the `if:` of the keepalive job below.
+    - cron: "41 0 * * 1"
+  workflow_dispatch:
+    inputs:
+      send_test_message:
+        description: "Only send a Telegram test message (no health check)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write # delete old state caches + keepalive (re-enable this workflow)
+
+# Never run two checks at once: they share the state cache.
+concurrency:
+  group: healthcheck
+  cancel-in-progress: false
+
+env:
+  STATE_FILE: .state/state.json
+  STATE_KEY_PREFIX: healthcheck-state-
+
+jobs:
+  check:
+    # The weekly keepalive schedule only re-enables the workflow; it doesn't add an extra check.
+    if: ${{ github.event.schedule != '41 0 * * 1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore state
+        if: ${{ !inputs.send_test_message }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: ${{ env.STATE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.STATE_KEY_PREFIX }}
+
+      - name: Send Telegram test message
+        if: ${{ inputs.send_test_message }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+          ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
+        run: python3 scripts/healthcheck.py --test-message
+
+      - name: Run health checks
+        if: ${{ !inputs.send_test_message }}
+        env:
+          TARGETS_JSON: ${{ secrets.TARGETS_JSON }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          REPORT_URL: ${{ secrets.REPORT_URL }}
+          REPORT_HEADERS: ${{ secrets.REPORT_HEADERS }}
+          REPORT_MODE: ${{ vars.REPORT_MODE || 'always' }}
+          ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
+        run: python3 scripts/healthcheck.py --state "$STATE_FILE"
+
+      # The state file holds only hashed keys, counters and timestamps (no URLs).
+      - name: Save state
+        id: save
+        if: ${{ always() && !inputs.send_test_message && hashFiles('.state/state.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: ${{ env.STATE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Caches are immutable, so every run creates a new one. Delete the old ones.
+      - name: Delete old state caches
+        if: ${{ always() && steps.save.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_KEY: ${{ env.STATE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          gh cache list --key "$STATE_KEY_PREFIX" --limit 100 --json id,key \
+            --jq ".[] | select(.key != \"$CURRENT_KEY\") | .id" \
+            | xargs -r -n1 gh cache delete
+
+  keepalive:
+    if: ${{ github.event_name == 'schedule' && github.event.schedule == '41 0 * * 1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-enable this workflow (resets the 60-day inactivity timer)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow enable healthcheck.yml
