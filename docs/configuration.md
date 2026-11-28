@@ -17,7 +17,7 @@
 
 ```json
 {
-  "defaults": { "timeout": 10, "retries": 2, "alert_after": 2 },
+  "defaults": { "timeout": 15, "retries": 2, "alert_after": 1 },
   "targets": [
     { "name": "web", "url": "https://example.com" },
     { "name": "api", "url": "https://api.example.com/health", "timeout": 5 }
@@ -42,7 +42,7 @@
 | `json` | | JSON 바디. `Content-Type: application/json` 자동 설정 |
 | `form` | | 폼 바디 객체. `application/x-www-form-urlencoded` 자동 설정 |
 | `body` | | 원문 문자열 바디. 필요하면 `headers`에 `Content-Type` 지정 |
-| `timeout` | `10` | 요청당 타임아웃(초) |
+| `timeout` | `15` | 요청당 타임아웃(초) |
 | `follow_redirects` | `true` | `false`면 3xx 응답을 그대로 결과로 봄 |
 | `verify_ssl` | `true` | `false`면 인증서 검증 생략 (자체 서명 인증서용. 권장하지 않음) |
 | `enabled` | `true` | `false`면 건너뜀 (지우지 않고 잠시 끄기) |
@@ -68,13 +68,13 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 |---|---|---|
 | `retries` | `2` | 한 번 실행 안에서 실패 시 재시도 횟수 (총 시도 = `retries + 1`) |
 | `retry_delay` | `3` | 재시도 간격(초) |
-| `alert_after` | `1` | **연속 몇 번의 실행**에서 실패해야 장애 알림을 보낼지. `2`면 5분 주기 기준 약 10분 연속 장애 시 알림 |
-| `reminder_minutes` | `0` | 장애가 계속되면 몇 분마다 재알림할지. `0`은 재알림 없음 |
+| `alert_after` | `1` | **연속 몇 번의 실행**에서 실패해야 장애 알림을 보낼지. 1시간 주기라서 `2`면 약 2시간 연속 장애 후에야 알림이 오므로, 기본값 `1`을 권장 |
+| `reminder_minutes` | `0` | 장애가 계속되면 몇 분마다 재알림할지. `0`은 재알림 없음. 실행할 때만 판단하므로 1시간 주기에선 `60`의 배수로 (예: `180`이면 3시간마다). 스케줄 지연을 감안해 최대 5분 일찍 와도 보냄 |
 | `show_url` | `false` | `true`면 텔레그램 알림에 메서드와 URL 표시 (로그에는 여전히 안 찍힘) |
 
 `retries`와 `alert_after`의 차이:
 - `retries`는 **같은 실행 안에서** 몇 초 간격으로 다시 시도합니다. 순간적인 네트워크 끊김을 걸러냅니다.
-- `alert_after`는 **여러 번의 실행(5분 간격)** 에 걸쳐 연속 실패해야 알립니다. 배포 중 잠깐 내려가는 경우 등을 걸러냅니다.
+- `alert_after`는 **여러 번의 실행(1시간 간격)** 에 걸쳐 연속 실패해야 알립니다. 배포 중 잠깐 내려가는 경우 등을 걸러냅니다.
 
 ## 알림 동작
 
@@ -89,6 +89,84 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 텔레그램 전송이 실패하면 상태를 저장하지 않고 워크플로를 실패 처리하므로, 다음 실행에서 같은 알림을 다시 시도합니다. (워크플로 실패 시 GitHub이 메일로도 알려줍니다.)
 
 대상의 `name`, `method`, `url` 중 하나를 바꾸면 새 대상으로 취급되어 상태가 초기화됩니다. 설정에서 지운 대상의 상태는 자동으로 정리됩니다.
+
+## 결과 리포트 API
+
+텔레그램 알림과 별개로, **매 실행마다 모든 대상의 성공/실패 기록**을 지정한 API로 보냅니다. 가용성 이력을 DB나 대시보드에 남길 때 씁니다.
+
+### 설정
+
+| 이름 | 종류 | 설명 |
+|---|---|---|
+| `REPORT_URL` | Secret | 기록을 받을 API 주소. 비어 있으면 리포트 기능이 꺼짐 |
+| `REPORT_HEADERS` | Secret | 붙일 헤더 JSON 객체. 예: `{"Authorization":"Bearer xxx"}`, `{"X-Api-Key":"xxx"}` |
+| `REPORT_MODE` | Variable | 언제 보낼지. 기본 `always` (보통 설정할 필요 없음) |
+
+`REPORT_MODE` 값:
+
+| 값 | 보내는 때 |
+|---|---|
+| `always` (기본) | 매 실행마다, 성공·실패 모두 |
+| `on_failure` | 실패한 대상이 하나라도 있을 때, 그리고 복구된 실행 한 번 더 |
+| `on_change` | 장애·복구·재알림처럼 상태가 바뀌어 텔레그램 알림이 나간 실행만 |
+
+### 요청 형식
+
+`POST REPORT_URL`, `Content-Type: application/json`, 타임아웃 15초, 실패 시 최대 3번 시도(4xx는 재시도 안 함).
+
+```json
+{
+  "source": "uptime-notifier",
+  "checked_at": "2026-11-28T03:07:12Z",
+  "run_url": "https://github.com/<owner>/<repo>/actions/runs/123456789",
+  "summary": { "total": 2, "up": 1, "down": 1 },
+  "results": [
+    {
+      "name": "web",
+      "method": "HEAD",
+      "url": "https://www.example.com",
+      "ok": true,
+      "status_code": 200,
+      "response_ms": 182,
+      "attempts": 1,
+      "error": null,
+      "state": "up",
+      "consecutive_failures": 0,
+      "down_since": null,
+      "event": null
+    },
+    {
+      "name": "api",
+      "method": "GET",
+      "url": "https://api.example.com/health",
+      "ok": false,
+      "status_code": 503,
+      "response_ms": 95,
+      "attempts": 3,
+      "error": "unexpected status 503",
+      "state": "down",
+      "consecutive_failures": 1,
+      "down_since": "2026-11-28T03:07:12Z",
+      "event": "down"
+    }
+  ]
+}
+```
+
+| 필드 | 설명 |
+|---|---|
+| `checked_at`, `down_since` | UTC, ISO 8601 |
+| `ok` | 이번 체크 성공 여부 |
+| `status_code` | 응답 코드. 연결 실패·타임아웃이면 `null` |
+| `error` | 실패 이유. 성공이면 `null` |
+| `state` | 알림 기준 상태 `up` / `down` (`alert_after` 반영) |
+| `consecutive_failures` | 연속 실패한 실행 횟수 |
+| `event` | 이번 실행에서 보낸 알림 종류 `down` / `still_down` / `recovered`, 없으면 `null` |
+
+- `url`은 쿼리 파라미터를 붙이기 전의 원래 주소입니다. 헤더·바디는 보내지 않습니다.
+- 리포트 API 호출이 실패해도 텔레그램 알림은 그대로 나가고 워크플로도 실패하지 않습니다(로그에 경고만 남음).
+- 받는 API는 2xx로 응답하면 됩니다. 응답 본문은 보지 않습니다.
+- 로컬에서 `--dry-run`으로 실행하면 보낼 페이로드를 출력만 합니다.
 
 ## 예시
 

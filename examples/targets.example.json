@@ -1,11 +1,11 @@
 {
   "defaults": {
-    "timeout": 10,
+    "timeout": 15,
     "retries": 2,
     "retry_delay": 3,
     "expected_status": ["2xx", "3xx"],
-    "alert_after": 2,
-    "reminder_minutes": 60
+    "alert_after": 1,
+    "reminder_minutes": 180
   },
   "targets": [
     {
@@ -29,8 +29,7 @@
       "method": "POST",
       "headers": { "X-Api-Key": "REPLACE_ME" },
       "json": { "source": "uptime-notifier" },
-      "expected_status": ["200-204"],
-      "timeout": 15
+      "expected_status": ["200-204"]
     },
     {
       "name": "legacy-form",

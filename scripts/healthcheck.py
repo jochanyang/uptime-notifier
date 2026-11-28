@@ -42,7 +42,7 @@ STATE_VERSION = 1
 ALLOWED_METHODS = {"HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 DEFAULTS: dict[str, Any] = {
     "method": "GET",
-    "timeout": 10,
+    "timeout": 15,
     "retries": 2,
     "retry_delay": 3,
     "expected_status": ["200-399"],
@@ -490,7 +490,10 @@ def apply_results(state: dict[str, Any], results: list[Result], now: float) -> l
                     events.append(Event("down", r, s["down_since"]))
             elif t.reminder_minutes > 0:
                 last = s.get("last_alert", s.get("down_since", now))
-                if now - last >= t.reminder_minutes * 60:
+                interval = t.reminder_minutes * 60
+                # Scheduled runs drift by a few minutes; don't skip a whole cycle because of it.
+                tolerance = min(300, interval * 0.1)
+                if now - last >= interval - tolerance:
                     s["last_alert"] = int(now)
                     events.append(Event("still_down", r, s.get("down_since")))
         if r.ok:
@@ -649,6 +652,94 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
         f.write(REDACT.clean("\n".join(lines)) + "\n")
 
 
+# --------------------------------------------------------------------------
+# Result report to an external API
+# --------------------------------------------------------------------------
+
+REPORT_MODES = ("always", "on_failure", "on_change")
+
+
+def should_report(mode: str, results: list[Result], events: list[Event]) -> bool:
+    if mode == "on_change":
+        return bool(events)
+    if mode == "on_failure":
+        # any failed target, plus the run where things recover
+        return any(not r.ok for r in results) or any(e.kind == "recovered" for e in events)
+    return True  # always (default): every run is recorded
+
+
+def build_report(results: list[Result], events: list[Event], state: dict[str, Any],
+                 now: float, run_url: str | None) -> dict[str, Any]:
+    event_by_key = {e.result.target.key: e.kind for e in events}
+    items = []
+    for r in results:
+        t = r.target
+        s = state["targets"].get(t.key, {})
+        items.append({
+            "name": t.name,
+            "method": t.method,
+            "url": t.url,
+            "ok": r.ok,
+            "status_code": r.status,
+            "response_ms": r.elapsed_ms,
+            "attempts": r.attempts,
+            "error": r.error or None,
+            "state": s.get("status", "up"),
+            "consecutive_failures": int(s.get("fail_count", 0)),
+            "down_since": _iso(s.get("down_since")),
+            "event": event_by_key.get(t.key),
+        })
+    down = sum(1 for r in results if not r.ok)
+    return {
+        "source": "uptime-notifier",
+        "checked_at": _iso(now),
+        "run_url": run_url,
+        "summary": {"total": len(results), "up": len(results) - down, "down": down},
+        "results": items,
+    }
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_report_headers(raw: str) -> dict[str, str]:
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ConfigError("REPORT_HEADERS must be a JSON object") from None
+    if not isinstance(data, dict):
+        raise ConfigError("REPORT_HEADERS must be a JSON object")
+    headers = {str(k): str(v) for k, v in data.items()}
+    REDACT.add(headers)
+    return headers
+
+
+def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float = 15) -> None:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    all_headers = {"Content-Type": "application/json", "User-Agent": "uptime-notifier/1.0", **headers}
+    last_err = ""
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=data, headers=all_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if 200 <= resp.status < 300:
+                    return
+                last_err = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+            if 400 <= exc.code < 500 and exc.code != 429:
+                break  # auth/payload problem: retrying won't help
+        except Exception as exc:
+            last_err = type(exc).__name__
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"report API failed: {last_err}")
+
+
 def ping_heartbeat(url: str) -> None:
     """Optional dead man's switch (e.g. healthchecks.io): proves this monitor itself is running."""
     if not url:
@@ -738,6 +829,27 @@ def main(argv: list[str] | None = None) -> int:
     state = load_state(args.state)
     events = apply_results(state, results, now)
     messages = build_messages(events, now, run_url)
+
+    report_url = os.environ.get("REPORT_URL", "").strip()
+    if report_url:
+        REDACT.add_url(report_url)
+        mode = (os.environ.get("REPORT_MODE") or "always").strip().lower()
+        if mode not in REPORT_MODES:
+            warn(f"unknown REPORT_MODE '{mode}', using always")
+            mode = "always"
+        if should_report(mode, results, events):
+            payload = build_report(results, events, state, now, run_url)
+            if args.dry_run:
+                print("----- report payload (dry-run) -----")
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                try:
+                    headers = parse_report_headers(os.environ.get("REPORT_HEADERS", ""))
+                    send_report(report_url, headers, payload)
+                    log(f"Report sent ({mode}).")
+                except Exception as exc:
+                    # Telegram is the primary channel: a report failure only warns.
+                    warn(str(exc))
 
     sent_ok = deliver(messages)
     if not sent_ok:

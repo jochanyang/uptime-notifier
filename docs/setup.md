@@ -75,6 +75,8 @@ curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates" | python3
 | `TELEGRAM_CHAT_ID` | ✅ | 2단계의 채팅 ID |
 | `TARGETS_JSON` | ✅ | 3단계 JSON 전체 |
 | `TELEGRAM_THREAD_ID` | | 토픽 ID (포럼 그룹만) |
+| `REPORT_URL` | | 매 실행의 성공/실패 기록을 보낼 API 주소. [설정 레퍼런스](configuration.md#결과-리포트-api) 참고 |
+| `REPORT_HEADERS` | | 리포트 API에 붙일 헤더 JSON. 예: `{"Authorization":"Bearer xxx"}` |
 | `HEARTBEAT_URL` | | [운영 가이드의 하트비트](operations.md#모니터-자체를-감시하기-하트비트) 참고 |
 
 [GitHub CLI](https://cli.github.com/)를 쓰면 더 편하고, 쉘 히스토리에 값이 남지 않습니다.
@@ -108,4 +110,4 @@ jq -c . targets.json | gh secret set TARGETS_JSON   # 한 줄로 압축해서 �
 
 처음 실행에서 이미 장애인 대상이 있으면 바로 🔴 알림이 옵니다. 모두 정상이면 알림이 오지 않는 것이 정상입니다(상태가 바뀔 때만 알림).
 
-이후엔 5분마다 자동 실행됩니다. 단, GitHub 스케줄은 지연될 수 있습니다. → [운영 가이드](operations.md#스케줄cron의-한계)
+이후엔 매시간 7분에 자동 실행됩니다. 단, GitHub 스케줄은 지연될 수 있습니다. → [운영 가이드](operations.md#스케줄cron의-한계)

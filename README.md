@@ -9,12 +9,13 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **HEAD / GET / POST** (PUT, PATCH, DELETE, OPTIONS도 지원), 쿼리 파라미터·헤더·JSON/폼/원문 바디
 - **성공 조건**: 기대 상태 코드(`200`, `2xx`, `200-299`), 응답 본문 포함 문자열, 최대 응답 시간
 - **재시도**와 타임아웃: 일시적인 네트워크 오류로 알림이 오지 않게
-- **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (5분마다 같은 알림이 쌓이지 않음)
+- **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (매시간 같은 알림이 쌓이지 않음)
   - N회 연속 실패 시에만 알림(`alert_after`), 장애 지속 시 주기적 재알림(`reminder_minutes`)
   - 복구 알림에 장애 지속 시간 표시
 - **비공개 유지**: URL·호스트·헤더 값을 로그에서 마스킹, 상태 파일엔 해시만 저장
 - **수동 실행 / 텔레그램 테스트 메시지** (`workflow_dispatch`)
 - **60일 비활성 자동 중지 방지** (주 1회 keepalive)
+- **결과 기록 API**: 매 실행마다 모든 대상의 성공/실패 기록을 지정한 API로 JSON POST (`REPORT_URL`)
 - 선택: 모니터 자체가 멈췄는지 감시하는 하트비트(`HEARTBEAT_URL`)
 - 의존성 없음 (Python 표준 라이브러리만 사용)
 
@@ -30,10 +31,12 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `TELEGRAM_CHAT_ID` | ✅ | 알림 받을 채팅 ID |
    | `TARGETS_JSON` | ✅ | 체크 대상 JSON |
    | `TELEGRAM_THREAD_ID` | | 포럼(토픽) 그룹의 토픽 ID |
+   | `REPORT_URL` | | 매 실행의 성공/실패 기록을 받을 API 주소 → [리포트 API](docs/configuration.md#결과-리포트-api) |
+   | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
    | `HEARTBEAT_URL` | | 하트비트 핑 URL (예: healthchecks.io) |
 
 4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다.
-5. 이후엔 5분마다 자동으로 실행됩니다.
+5. 이후엔 매시간 7분(UTC 기준, 한국 시간도 매시 7분)에 자동으로 실행됩니다.
 
 ## 문서
 
@@ -45,7 +48,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 ## 구조
 
 ```
-.github/workflows/healthcheck.yml   # 5분 주기 헬스체크 + 주간 keepalive
+.github/workflows/healthcheck.yml   # 1시간 주기 헬스체크 + 주간 keepalive
 .github/workflows/test.yml          # 단위 테스트 (시크릿 사용 안 함)
 scripts/healthcheck.py              # 체크/알림 로직
 tests/test_healthcheck.py           # 단위 테스트
@@ -69,5 +72,5 @@ HTTP 상태: 503
 ```
 🟢 복구됨: api-health
 HTTP 상태: 200 (182ms)
-장애 시간: 15분
+장애 시간: 2시간
 ```

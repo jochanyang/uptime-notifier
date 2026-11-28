@@ -240,5 +240,73 @@ class OutputTests(Base):
             self.assertFalse(os.path.exists(state))
 
 
+class ReportTests(Base):
+    def _results(self):
+        ok_t, bad_t = self.targets([{"name": "ok", "url": self.base + "/ok"},
+                                    {"name": "bad", "url": self.base + "/fail"}])
+        return [hc.Result(ok_t, True, 200, 5, "", 1), hc.Result(bad_t, False, 503, 7, "unexpected status 503", 3)]
+
+    def test_should_report(self):
+        results = self._results()
+        all_ok = [results[0]]
+        self.assertTrue(hc.should_report("on_failure", results, []))
+        self.assertFalse(hc.should_report("on_failure", all_ok, []))
+        recovered = [hc.Event("recovered", results[0], 0)]
+        self.assertTrue(hc.should_report("on_failure", all_ok, recovered))
+        self.assertTrue(hc.should_report("always", all_ok, []))
+        self.assertTrue(hc.should_report("always", results, []))
+        self.assertFalse(hc.should_report("on_change", results, []))
+
+    def test_payload(self):
+        results = self._results()
+        state = {"version": 1, "targets": {}}
+        events = hc.apply_results(state, results, 1_700_000_000)
+        payload = hc.build_report(results, events, state, 1_700_000_000, None)
+        self.assertEqual(payload["summary"], {"total": 2, "up": 1, "down": 1})
+        bad = payload["results"][1]
+        self.assertEqual((bad["name"], bad["ok"], bad["status_code"], bad["event"], bad["state"]),
+                         ("bad", False, 503, "down", "down"))
+        self.assertEqual(bad["down_since"], "2023-11-14T22:13:20Z")
+        self.assertIsNone(payload["results"][0]["error"])
+
+    def test_main_reports_successful_run_by_default(self):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            os.environ.pop("REPORT_MODE", None)
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+            tg.assert_not_called()
+        self.assertEqual(Handler.last_request["path"], "/report")
+        self.assertEqual(json.loads(Handler.last_request["body"])["summary"], {"total": 1, "up": 1, "down": 0})
+
+    def test_main_sends_report_on_failure(self):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [
+            {"name": "ok", "url": self.base + "/ok"},
+            {"name": "bad", "url": self.base + "/fail"},
+        ]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report", "REPORT_HEADERS": '{"Authorization": "Bearer rpt-token"}'}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_telegram"), mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        req = Handler.last_request
+        self.assertEqual((req["method"], req["path"]), ("POST", "/report"))
+        self.assertEqual(req["headers"]["Authorization"], "Bearer rpt-token")
+        body = json.loads(req["body"])
+        self.assertEqual(body["summary"]["down"], 1)
+
+    def test_report_failure_does_not_block_alerts(self):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_report", side_effect=RuntimeError("down")), \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+            tg.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

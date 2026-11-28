@@ -11,6 +11,7 @@ python3 scripts/healthcheck.py --config targets.json --dry-run --state .state/lo
 
 - 각 대상의 `[UP]` / `[DOWN]` 결과가 출력됩니다.
 - 보낼 텔레그램 메시지가 `----- telegram message (dry-run) -----` 아래에 출력됩니다.
+- `REPORT_URL` 환경 변수를 주면 리포트 API로 보낼 JSON이 `----- report payload (dry-run) -----` 아래에 출력됩니다(전송은 안 함).
 - 상태는 `.state/local.json`에 저장됩니다. 같은 명령을 다시 실행하면 상태가 바뀐 대상만 알림이 나오는 걸 확인할 수 있습니다.
 - 처음부터 다시 보고 싶으면 `rm -rf .state`.
 
@@ -80,4 +81,4 @@ TARGETS_JSON="$(cat targets.json)" python3 scripts/healthcheck.py --dry-run
 python3 -m unittest discover -s tests -v
 ```
 
-로컬 HTTP 서버를 띄워 HEAD/GET/POST, 파라미터, 재시도, 리다이렉트, 상태 전이, 로그 마스킹을 확인합니다. 외부 네트워크나 시크릿이 필요 없고, PR을 올리면 `Test` 워크플로가 같은 테스트를 실행합니다.
+로컬 HTTP 서버를 띄워 HEAD/GET/POST, 파라미터, 재시도, 리다이렉트, 상태 전이, 로그 마스킹, 리포트 API 전송을 확인합니다. 외부 네트워크나 시크릿이 필요 없고, PR을 올리면 `Test` 워크플로가 같은 테스트를 실행합니다.
