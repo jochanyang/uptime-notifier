@@ -50,7 +50,7 @@ DEFAULTS: dict[str, Any] = {
     "verify_ssl": True,
     "alert_after": 1,
     "reminder_minutes": 0,
-    "show_url": False,
+    "show_url": True,
     "enabled": True,
 }
 TELEGRAM_MAX_LEN = 4000
@@ -284,7 +284,7 @@ def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> T
         verify_ssl=bool(merged.get("verify_ssl")),
         alert_after=_as_int(merged.get("alert_after"), "alert_after", name, 1),
         reminder_minutes=_as_int(merged.get("reminder_minutes"), "reminder_minutes", name),
-        show_url=bool(merged.get("show_url")),
+        show_url=bool(merged.get("show_url", True)),
     )
 
 
@@ -524,7 +524,7 @@ def _tz():
 def fmt_time(ts: float | None) -> str:
     if ts is None:
         return "-"
-    return datetime.fromtimestamp(ts, _tz()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    return datetime.fromtimestamp(ts, _tz()).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def fmt_duration(seconds: float) -> str:
@@ -544,53 +544,54 @@ def fmt_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
+def _target_label(t: Target) -> str:
+    # Full URL goes only to the private Telegram chat, never to the Actions log.
+    if t.show_url:
+        return f"• URL: {html.escape(t.full_url())}"
+    return f"• 대상: {html.escape(t.name)}"
+
+
+def _status_line(r: Result) -> str:
+    if r.status is not None:
+        line = f"• http code : {r.status}"
+        if not r.ok and r.error and not r.error.startswith("unexpected status"):
+            line += f" ({html.escape(r.error)})"  # e.g. body check or slow response
+        return line
+    return f"• 오류 : {html.escape(r.error or 'unknown')}"
+
+
 def format_event(ev: Event, now: float) -> str:
     r, t = ev.result, ev.result.target
-    name = html.escape(t.name)
-    lines: list[str] = []
     if ev.kind == "down":
-        lines.append(f"🔴 <b>장애 발생</b>: {name}")
+        lines = [
+            "💀 헬스체크 비정상 감지!",
+            _target_label(t),
+            _status_line(r),
+            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
+        ]
     elif ev.kind == "still_down":
-        lines.append(f"🟠 <b>장애 지속 중</b>: {name}")
+        lines = [
+            "⚠️ 헬스체크 비정상 지속!",
+            _target_label(t),
+            _status_line(r),
+            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
+            f"• 지속 시간: {fmt_duration(now - (ev.down_since or now))}",
+        ]
     else:
-        lines.append(f"🟢 <b>복구됨</b>: {name}")
-    if t.show_url:
-        lines.append(f"URL: <code>{html.escape(t.method)} {html.escape(t.url)}</code>")
-    if ev.kind in ("down", "still_down"):
-        lines.append(f"원인: {html.escape(r.error or 'unknown')}")
-        if r.status is not None:
-            lines.append(f"HTTP 상태: {r.status}")
-        lines.append(f"시도 횟수: {r.attempts}회")
+        lines = [
+            "✅ 헬스체크 정상 복구!",
+            _target_label(t),
+            _status_line(r),
+            f"• 복구 시각: {fmt_time(now)}",
+        ]
         if ev.down_since:
-            lines.append(f"장애 시작: {fmt_time(ev.down_since)}")
-            if ev.kind == "still_down":
-                lines.append(f"지속 시간: {fmt_duration(now - ev.down_since)}")
-    else:
-        lines.append(f"HTTP 상태: {r.status} ({r.elapsed_ms}ms)")
-        if ev.down_since:
-            lines.append(f"장애 시간: {fmt_duration(now - ev.down_since)}")
+            lines.append(f"• 장애 시간: {fmt_duration(now - ev.down_since)}")
     return "\n".join(lines)
 
 
-def build_messages(events: list[Event], now: float, run_url: str | None) -> list[str]:
-    if not events:
-        return []
-    blocks = [format_event(e, now) for e in events]
-    footer = f"\n\n🕒 {fmt_time(now)}"
-    if run_url:
-        footer += f'\n<a href="{html.escape(run_url)}">실행 로그</a>'
-    messages: list[str] = []
-    current = ""
-    for b in blocks:
-        candidate = f"{current}\n\n{b}" if current else b
-        if len(candidate) + len(footer) > TELEGRAM_MAX_LEN and current:
-            messages.append(current + footer)
-            current = b
-        else:
-            current = candidate
-    if current:
-        messages.append(current[: TELEGRAM_MAX_LEN - len(footer)] + footer)
-    return messages
+def build_messages(events: list[Event], now: float, run_url: str | None = None) -> list[str]:
+    """One Telegram message per event, in the fixed format above."""
+    return [format_event(e, now)[:TELEGRAM_MAX_LEN] for e in events]
 
 
 def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
@@ -785,8 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         ok = True
         for m in messages:
             if args.dry_run:
-                print("----- telegram message (dry-run) -----")
-                print(m)
+                print("----- telegram message (dry-run, URL masked) -----")
+                print(REDACT.clean(m))
                 continue
             try:
                 send_telegram(token, chat_id, m, thread_id)

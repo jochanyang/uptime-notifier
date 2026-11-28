@@ -70,7 +70,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 | `retry_delay` | `3` | 재시도 간격(초) |
 | `alert_after` | `1` | **연속 몇 번의 실행**에서 실패해야 장애 알림을 보낼지. 1시간 주기라서 `2`면 약 2시간 연속 장애 후에야 알림이 오므로, 기본값 `1`을 권장 |
 | `reminder_minutes` | `0` | 장애가 계속되면 몇 분마다 재알림할지. `0`은 재알림 없음. 실행할 때만 판단하므로 1시간 주기에선 `60`의 배수로 (예: `180`이면 3시간마다). 스케줄 지연을 감안해 최대 5분 일찍 와도 보냄 |
-| `show_url` | `false` | `true`면 텔레그램 알림에 메서드와 URL 표시 (로그에는 여전히 안 찍힘) |
+| `show_url` | `true` | 텔레그램 알림에 전체 URL(파라미터 포함)을 표시. `false`면 URL 대신 `name`을 표시. 어느 쪽이든 Actions 로그에는 URL이 안 찍힘 |
 
 `retries`와 `alert_after`의 차이:
 - `retries`는 **같은 실행 안에서** 몇 초 간격으로 다시 시도합니다. 순간적인 네트워크 끊김을 걸러냅니다.
@@ -80,15 +80,53 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 | 이전 상태 | 이번 결과 | 알림 |
 |---|---|---|
-| 정상 | 실패 (연속 `alert_after`회 도달) | 🔴 장애 발생 |
-| 장애 | 실패 | 없음 (`reminder_minutes` 경과 시 🟠 장애 지속 중) |
-| 장애 | 성공 | 🟢 복구됨 (장애 시간 포함) |
+| 정상 | 실패 (연속 `alert_after`회 도달) | 💀 헬스체크 비정상 감지! |
+| 장애 | 실패 | 없음 (`reminder_minutes` 경과 시 ⚠️ 헬스체크 비정상 지속!) |
+| 장애 | 성공 | ✅ 헬스체크 정상 복구! |
 | 정상 | 성공 | 없음 |
 
-같은 실행에서 여러 대상의 상태가 바뀌면 메시지 하나로 묶어서 보냅니다.
+대상마다 메시지를 따로 보냅니다.
 텔레그램 전송이 실패하면 상태를 저장하지 않고 워크플로를 실패 처리하므로, 다음 실행에서 같은 알림을 다시 시도합니다. (워크플로 실패 시 GitHub이 메일로도 알려줍니다.)
 
 대상의 `name`, `method`, `url` 중 하나를 바꾸면 새 대상으로 취급되어 상태가 초기화됩니다. 설정에서 지운 대상의 상태는 자동으로 정리됩니다.
+
+## 알림 메시지 형식
+
+시각은 `ALERT_TIMEZONE`(기본 `Asia/Seoul`, 즉 KST) 기준 `YYYY-MM-DD HH:MM:SS`입니다.
+
+**장애 감지**
+
+```
+💀 헬스체크 비정상 감지!
+• URL: https://api.example.com/health
+• http code : 503
+• 발생 시각: 2026-11-28 10:30:25
+```
+
+**장애 지속** (`reminder_minutes`를 설정한 경우)
+
+```
+⚠️ 헬스체크 비정상 지속!
+• URL: https://api.example.com/health
+• http code : 503
+• 발생 시각: 2026-11-28 10:30:25
+• 지속 시간: 3시간
+```
+
+**복구**
+
+```
+✅ 헬스체크 정상 복구!
+• URL: https://api.example.com/health
+• http code : 200
+• 복구 시각: 2026-11-28 12:30:25
+• 장애 시간: 2시간
+```
+
+- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `• http code` 대신 `• 오류 : timeout after 15s`처럼 원인을 표시합니다.
+- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `• http code : 200 (expected text not found in response body)`
+- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다.
+- `발생 시각`은 처음 실패가 감지된 실행 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
 
 ## 결과 리포트 API
 

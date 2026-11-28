@@ -199,14 +199,52 @@ class StateTests(Base):
 
 
 class OutputTests(Base):
-    def test_redaction_and_messages(self):
-        t = self.targets([{"name": "<api>", "url": "https://secret-host.example/x"}])[0]
+    def test_redaction(self):
+        self.targets([{"name": "api", "url": "https://secret-host.example/x"}])
         self.assertNotIn("secret-host", hc.REDACT.clean("error for https://secret-host.example/x and secret-host.example"))
-        r = hc.Result(t, False, None, 5, "connection error", 3)
-        msgs = hc.build_messages([hc.Event("down", r, 0)], 60, None)
-        self.assertEqual(len(msgs), 1)
-        self.assertIn("&lt;api&gt;", msgs[0])
-        self.assertNotIn("secret-host", msgs[0])  # show_url defaults to false
+
+    # 2026-11-28 01:30:25 UTC == 2026-11-28 10:30:25 KST
+    T0 = 1795829425
+
+    def test_down_message_format(self):
+        t = self.targets([{"name": "api", "url": "https://svc.example/health", "params": {"a": "1"}}])[0]
+        r = hc.Result(t, False, 503, 5, "unexpected status 503", 3)
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            msgs = hc.build_messages([hc.Event("down", r, self.T0)], self.T0)
+        self.assertEqual(msgs, [
+            "💀 헬스체크 비정상 감지!\n"
+            "• URL: https://svc.example/health?a=1\n"
+            "• http code : 503\n"
+            "• 발생 시각: 2026-11-28 10:30:25"
+        ])
+
+    def test_down_without_http_code_shows_reason(self):
+        t = self.targets([{"name": "api", "url": "https://svc.example/"}])[0]
+        r = hc.Result(t, False, None, 15000, "timeout after 15s", 3)
+        msg = hc.build_messages([hc.Event("down", r, self.T0)], self.T0)[0]
+        self.assertIn("• 오류 : timeout after 15s", msg)
+        self.assertNotIn("http code", msg)
+
+    def test_recovered_and_still_down_format(self):
+        t = self.targets([{"name": "api", "url": "https://svc.example/"}])[0]
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            ok = hc.build_messages([hc.Event("recovered", hc.Result(t, True, 200, 80, "", 1), self.T0)],
+                                   self.T0 + 7200)[0]
+            still = hc.build_messages([hc.Event("still_down", hc.Result(t, False, 502, 9, "unexpected status 502", 3),
+                                                self.T0)], self.T0 + 3600)[0]
+        self.assertEqual(ok, "✅ 헬스체크 정상 복구!\n• URL: https://svc.example/\n• http code : 200\n"
+                             "• 복구 시각: 2026-11-28 12:30:25\n• 장애 시간: 2시간")
+        self.assertEqual(still, "⚠️ 헬스체크 비정상 지속!\n• URL: https://svc.example/\n• http code : 502\n"
+                                "• 발생 시각: 2026-11-28 10:30:25\n• 지속 시간: 1시간")
+
+    def test_show_url_false_and_escaping(self):
+        t = self.targets([{"name": "<api>", "url": "https://svc.example/?a=1&b=2", "show_url": False}])[0]
+        msg = hc.build_messages([hc.Event("down", hc.Result(t, False, 500, 1, "unexpected status 500", 1), 0)], 0)[0]
+        self.assertIn("• 대상: &lt;api&gt;", msg)
+        self.assertNotIn("svc.example", msg)
+        t2 = self.targets([{"name": "x", "url": "https://svc.example/?a=1&b=2"}])[0]
+        msg = hc.build_messages([hc.Event("down", hc.Result(t2, False, 500, 1, "unexpected status 500", 1), 0)], 0)[0]
+        self.assertIn("https://svc.example/?a=1&amp;b=2", msg)
 
     def test_main_dry_run_does_not_leak(self):
         cfg = json.dumps({"defaults": {"retries": 0}, "targets": [
@@ -220,7 +258,7 @@ class OutputTests(Base):
             code = hc.main(["--dry-run", "--state", state])
             printed = "".join(c.args[0] for c in out.write.call_args_list)
             self.assertEqual(code, 0)
-            self.assertIn("장애 발생", printed)
+            self.assertIn("헬스체크 비정상 감지", printed)
             # On GitHub Actions the only lines allowed to carry the host are
             # ::add-mask:: commands, which the runner consumes instead of displaying.
             leaked = [line for line in printed.splitlines()

@@ -10,7 +10,7 @@ python3 scripts/healthcheck.py --config targets.json --dry-run --state .state/lo
 ```
 
 - 각 대상의 `[UP]` / `[DOWN]` 결과가 출력됩니다.
-- 보낼 텔레그램 메시지가 `----- telegram message (dry-run) -----` 아래에 출력됩니다.
+- 보낼 텔레그램 메시지가 `----- telegram message (dry-run, URL masked) -----` 아래에 출력됩니다. 드라이런 출력에서도 URL은 `***`로 가려지고, 실제 텔레그램 메시지에는 전체 URL이 들어갑니다.
 - `REPORT_URL` 환경 변수를 주면 리포트 API로 보낼 JSON이 `----- report payload (dry-run) -----` 아래에 출력됩니다(전송은 안 함).
 - 상태는 `.state/local.json`에 저장됩니다. 같은 명령을 다시 실행하면 상태가 바뀐 대상만 알림이 나오는 걸 확인할 수 있습니다.
 - 처음부터 다시 보고 싶으면 `rm -rf .state`.
@@ -58,9 +58,9 @@ TARGETS_JSON="$(cat targets.json)" python3 scripts/healthcheck.py --dry-run
 ]
 ```
 
-1. 실행 → 🔴 장애 발생
+1. 실행 → 💀 헬스체크 비정상 감지!
 2. 다시 실행 → 알림 없음 (이미 장애 상태)
-3. URL을 `https://httpbin.org/status/200`으로 바꾸면 `url`이 바뀌어 새 대상으로 취급되니, 대신 `expected_status`를 `[503]`으로 바꾸고 실행 → 🟢 복구됨
+3. URL을 `https://httpbin.org/status/200`으로 바꾸면 `url`이 바뀌어 새 대상으로 취급되니, 대신 `expected_status`를 `[503]`으로 바꾸고 실행 → ✅ 헬스체크 정상 복구!
 
 ## 4. 옵션
 

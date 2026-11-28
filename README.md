@@ -59,18 +59,18 @@ docs/                               # 한국어 가이드
 ## 알림 예시
 
 ```
-🔴 장애 발생: api-health
-원인: unexpected status 503
-HTTP 상태: 503
-시도 횟수: 3회
-장애 시작: 2026-11-28 11:35:02 KST
-
-🕒 2026-11-28 11:35:02 KST
-실행 로그
+💀 헬스체크 비정상 감지!
+• URL: https://api.example.com/health
+• http code : 503
+• 발생 시각: 2026-11-28 10:30:25
 ```
 
 ```
-🟢 복구됨: api-health
-HTTP 상태: 200 (182ms)
-장애 시간: 2시간
+✅ 헬스체크 정상 복구!
+• URL: https://api.example.com/health
+• http code : 200
+• 복구 시각: 2026-11-28 12:30:25
+• 장애 시간: 2시간
 ```
+
+시각은 한국 시간(KST) 기준입니다. URL은 비공개 텔레그램 채팅에만 표시되고 Actions 로그에는 남지 않습니다. 형식 전체는 [설정 레퍼런스](docs/configuration.md#알림-메시지-형식)에 있습니다.
