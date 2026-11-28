@@ -51,6 +51,7 @@ DEFAULTS: dict[str, Any] = {
     "alert_after": 1,
     "reminder_minutes": 0,
     "show_url": True,
+    "treat_429_as": "up",
     "enabled": True,
 }
 TELEGRAM_MAX_LEN = 4000
@@ -156,6 +157,7 @@ class Target:
     alert_after: int
     reminder_minutes: int
     show_url: bool
+    treat_429_as: str = "up"
     key: str = ""
 
     def full_url(self) -> str:
@@ -285,7 +287,15 @@ def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> T
         alert_after=_as_int(merged.get("alert_after"), "alert_after", name, 1),
         reminder_minutes=_as_int(merged.get("reminder_minutes"), "reminder_minutes", name),
         show_url=bool(merged.get("show_url", True)),
+        treat_429_as=_treat_429(merged.get("treat_429_as"), name),
     )
+
+
+def _treat_429(value: Any, name: str) -> str:
+    v = str(value if value is not None else "up").strip().lower()
+    if v not in ("up", "down"):
+        raise ConfigError(f"target '{name}': treat_429_as must be \"up\" or \"down\"")
+    return v
 
 
 def load_targets(raw_text: str, key_secret: str) -> list[Target]:
@@ -354,6 +364,8 @@ class Result:
     elapsed_ms: int | None = None
     error: str = ""  # may contain sensitive details: only goes to Telegram
     attempts: int = 0
+    rate_limited: bool = False  # final answer was 429 Too Many Requests
+    retry_after: float | None = None  # seconds, from the Retry-After header
 
 
 def _status_ok(status: int, ranges: list[tuple[int, int]]) -> bool:
@@ -377,6 +389,7 @@ def check_once(t: Target, user_agent: str) -> Result:
     start = time.monotonic()
     status: int | None = None
     body = b""
+    retry_after: float | None = None
     try:
         with opener.open(req, timeout=t.timeout) as resp:
             status = resp.status
@@ -384,6 +397,8 @@ def check_once(t: Target, user_agent: str) -> Result:
                 body = resp.read(2 * 1024 * 1024)
     except urllib.error.HTTPError as exc:  # non-2xx: still a valid HTTP response
         status = exc.code
+        if status == 429:
+            retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
         if t.expected_body_contains is not None:
             try:
                 body = exc.read(2 * 1024 * 1024)
@@ -400,6 +415,11 @@ def check_once(t: Target, user_agent: str) -> Result:
         return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
 
     elapsed = _ms(start)
+    if status == 429 and not _status_ok(status, t.expected_status):
+        # The server is alive but throttling us. Whether that counts as up is
+        # decided in check() after retries.
+        return Result(t, False, status, elapsed, "rate limited (HTTP 429)",
+                      rate_limited=True, retry_after=retry_after)
     if not _status_ok(status, t.expected_status):
         return Result(t, False, status, elapsed, f"unexpected status {status}")
     if t.expected_body_contains is not None:
@@ -415,6 +435,23 @@ def _ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
+MAX_RETRY_AFTER = 30.0  # seconds; keeps a run short even if a server asks for more
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(value)
+        return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
 def check(t: Target, user_agent: str) -> Result:
     result = Result(t, False)
     for attempt in range(1, t.retries + 2):
@@ -423,7 +460,13 @@ def check(t: Target, user_agent: str) -> Result:
         if result.ok:
             return result
         if attempt <= t.retries:
-            time.sleep(t.retry_delay)
+            delay = t.retry_delay
+            if result.rate_limited and result.retry_after is not None:
+                delay = max(delay, min(result.retry_after, MAX_RETRY_AFTER))
+            time.sleep(delay)
+    if result.rate_limited and t.treat_429_as == "up":
+        # Still 429 after retries: the service answered, it is just throttling.
+        result.ok = True
     return result
 
 
@@ -547,51 +590,102 @@ def fmt_duration(seconds: float) -> str:
 def _target_label(t: Target) -> str:
     # Full URL goes only to the private Telegram chat, never to the Actions log.
     if t.show_url:
-        return f"• URL: {html.escape(t.full_url())}"
-    return f"• 대상: {html.escape(t.name)}"
+        return f"URL: {html.escape(t.full_url())}"
+    return f"대상: {html.escape(t.name)}"
 
 
-def _status_line(r: Result) -> str:
+def _status_text(r: Result) -> str:
     if r.status is not None:
-        line = f"• http code : {r.status}"
-        if not r.ok and r.error and not r.error.startswith("unexpected status"):
-            line += f" ({html.escape(r.error)})"  # e.g. body check or slow response
-        return line
-    return f"• 오류 : {html.escape(r.error or 'unknown')}"
+        text = f"http code : {r.status}"
+        if r.ok and r.rate_limited:
+            text += " (rate limited)"
+        elif not r.ok and r.error and not r.error.startswith("unexpected status") and not r.rate_limited:
+            text += f" ({html.escape(r.error)})"  # e.g. body check or slow response
+        return text
+    return f"오류 : {html.escape(r.error or 'unknown')}"
 
 
-def format_event(ev: Event, now: float) -> str:
-    r, t = ev.result, ev.result.target
-    if ev.kind == "down":
-        lines = [
-            "💀 헬스체크 비정상 감지!",
-            _target_label(t),
-            _status_line(r),
-            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
+def _duration_suffix(ev: Event, now: float) -> str:
+    if ev.down_since is None:
+        return ""
+    if ev.kind == "recovered":
+        return f" · 장애 시간: {fmt_duration(now - ev.down_since)}"
+    if ev.kind == "still_down":
+        return f" · 지속 시간: {fmt_duration(now - ev.down_since)}"
+    return ""
+
+
+# Order in which kinds appear, with (single-kind title, time label, mixed-section title).
+_KINDS = {
+    "down": ("💀 헬스체크 비정상 감지!", "발생 시각", "💀 비정상"),
+    "still_down": ("⚠️ 헬스체크 비정상 지속!", "확인 시각", "⚠️ 비정상 지속"),
+    "recovered": ("✅ 헬스체크 정상 복구!", "복구 시각", "✅ 복구"),
+}
+
+
+def _pack(header: str, entries: list[tuple[str | None, str]], limit: int) -> list[str]:
+    """Join entries under a header, splitting into several messages if needed.
+
+    entries are (section title or None, item text). A new section starts after a
+    blank line; items of the same section follow on consecutive lines. A
+    continuation message repeats the header with "(계속)" and the section title.
+    """
+    start = object()
+
+    def piece_for(section: str | None, text: str, new_section: bool) -> str:
+        if new_section:
+            return "\n\n" + (f"{section}\n" if section else "") + text
+        return "\n" + text
+
+    messages: list[str] = []
+    cur, cur_section, has_items = header, start, False
+    for section, text in entries:
+        piece = piece_for(section, text, section != cur_section)
+        if has_items and len(cur) + len(piece) > limit:
+            messages.append(cur)
+            cur, cur_section, has_items = header + " (계속)", start, False
+            piece = piece_for(section, text, True)
+        if len(cur) + len(piece) > limit:  # a single huge item: truncate it
+            piece = piece[: max(limit - len(cur) - 1, 0)] + "…"
+        cur += piece
+        cur_section, has_items = section, True
+    messages.append(cur)
+    return messages
+
+
+def build_messages(events: list[Event], now: float, run_url: str | None = None,
+                   limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+    """One combined Telegram message per run (split only if it gets too long)."""
+    if not events:
+        return []
+    by_kind: dict[str, list[Event]] = {k: [] for k in _KINDS}
+    for e in events:
+        by_kind[e.kind].append(e)
+    kinds = [k for k in _KINDS if by_kind[k]]
+
+    if len(kinds) == 1:
+        kind = kinds[0]
+        group = by_kind[kind]
+        title, time_label, _ = _KINDS[kind]
+        if kind == "down":
+            when = min((e.down_since or now) for e in group)
+        else:
+            when = now
+        header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
+        entries = [
+            (None, f"{i}) {_target_label(e.result.target)}\n   {_status_text(e.result)}{_duration_suffix(e, now)}")
+            for i, e in enumerate(group, 1)
         ]
-    elif ev.kind == "still_down":
-        lines = [
-            "⚠️ 헬스체크 비정상 지속!",
-            _target_label(t),
-            _status_line(r),
-            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
-            f"• 지속 시간: {fmt_duration(now - (ev.down_since or now))}",
-        ]
-    else:
-        lines = [
-            "✅ 헬스체크 정상 복구!",
-            _target_label(t),
-            _status_line(r),
-            f"• 복구 시각: {fmt_time(now)}",
-        ]
-        if ev.down_since:
-            lines.append(f"• 장애 시간: {fmt_duration(now - ev.down_since)}")
-    return "\n".join(lines)
+        return _pack(header, entries, limit)
 
-
-def build_messages(events: list[Event], now: float, run_url: str | None = None) -> list[str]:
-    """One Telegram message per event, in the fixed format above."""
-    return [format_event(e, now)[:TELEGRAM_MAX_LEN] for e in events]
+    header = f"📋 헬스체크 결과 ({fmt_time(now)})"
+    entries = []
+    for kind in kinds:
+        group = by_kind[kind]
+        section = f"{_KINDS[kind][2]} ({len(group)}건)"
+        for e in group:
+            entries.append((section, f"• {_target_label(e.result.target)}\n  {_status_text(e.result)}{_duration_suffix(e, now)}"))
+    return _pack(header, entries, limit)
 
 
 def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
@@ -642,7 +736,7 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
         return
     lines = ["## Health check", "", "| Target | Result | HTTP | Time | Attempts |", "|---|---|---|---|---|"]
     for r in results:
-        icon = "✅" if r.ok else "❌"
+        icon = ("⚠️ 429" if r.rate_limited else "✅") if r.ok else "❌"
         lines.append(
             f"| {r.target.name} | {icon} | {r.status if r.status is not None else '-'} | "
             f"{r.elapsed_ms if r.elapsed_ms is not None else '-'}ms | {r.attempts} |"
@@ -684,7 +778,8 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
             "status_code": r.status,
             "response_ms": r.elapsed_ms,
             "attempts": r.attempts,
-            "error": r.error or None,
+            "error": (r.error or None) if not r.ok else None,
+            "rate_limited": r.rate_limited,
             "state": s.get("status", "up"),
             "consecutive_failures": int(s.get("fail_count", 0)),
             "down_since": _iso(s.get("down_since")),
@@ -820,7 +915,9 @@ def main(argv: list[str] | None = None) -> int:
         results = list(pool.map(lambda t: check(t, ua), targets))
 
     for r in results:
-        if r.ok:
+        if r.ok and r.rate_limited:
+            log(f"  [UP]   {r.target.name}: HTTP 429 rate limited, counted as up (attempts: {r.attempts})")
+        elif r.ok:
             log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts})")
         else:
             # Error details may include hostnames; REDACT removes known values.

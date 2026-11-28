@@ -59,8 +59,25 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 | `expected_status` | `["200-399"]` | 정상으로 볼 상태 코드. `200`, `"2xx"`, `"200-299"` 또는 이들의 배열 |
 | `expected_body_contains` | | 응답 본문에 이 문자열이 있어야 정상 (`HEAD` 불가, 앞 2MB만 검사) |
 | `max_response_ms` | | 응답이 이보다 느리면 장애로 판단 |
+| `treat_429_as` | `"up"` | 재시도 후에도 `429 Too Many Requests`면 어떻게 볼지. `"up"`은 정상(서버는 살아 있고 요청만 제한함), `"down"`은 장애 |
 
 > 💡 `expected_status` 기본값에 3xx가 포함된 건 `follow_redirects: false`일 때를 위한 것입니다. 리다이렉트를 따라가면 최종 응답 코드로 판단합니다.
+
+#### 429 (요청 너무 많음) 처리
+
+일부 사이트는 봇이나 해외 IP(GitHub 러너)의 요청에 `429`를 돌려줍니다. 서버가 죽은 게 아니라 요청을 제한하는 것이라 기본값으로는 장애로 보지 않습니다.
+
+1. `429`를 받으면 서버가 준 `Retry-After` 시간만큼 기다렸다가 재시도합니다(`retry_delay`보다 길 때만, 최대 30초).
+2. 재시도 중 정상 응답이 오면 그대로 정상입니다.
+3. 끝까지 `429`면 `treat_429_as`를 따릅니다. 기본 `"up"`이면 정상으로 처리하고, 로그·Summary에 "rate limited"로 표시합니다. 이 상태로는 장애 알림이 가지 않습니다.
+
+`429`도 장애로 알림받고 싶은 대상만 `"treat_429_as": "down"`을 지정하세요. `expected_status`에 `429`를 넣으면 제한 여부와 관계없이 그냥 정상 응답으로 봅니다.
+
+`429`가 자주 나오면 User-Agent를 브라우저처럼 바꾸면 나아지기도 합니다.
+
+```json
+{ "name": "www", "url": "https://www.example.com", "headers": { "User-Agent": "Mozilla/5.0 (compatible; uptime-check)" } }
+```
 
 ### 재시도와 알림
 
@@ -85,48 +102,69 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 | 장애 | 성공 | ✅ 헬스체크 정상 복구! |
 | 정상 | 성공 | 없음 |
 
-대상마다 메시지를 따로 보냅니다.
+같은 실행에서 상태가 바뀐 대상들은 메시지 하나로 묶어서 보냅니다. → [알림 메시지 형식](#알림-메시지-형식)
 텔레그램 전송이 실패하면 상태를 저장하지 않고 워크플로를 실패 처리하므로, 다음 실행에서 같은 알림을 다시 시도합니다. (워크플로 실패 시 GitHub이 메일로도 알려줍니다.)
 
 대상의 `name`, `method`, `url` 중 하나를 바꾸면 새 대상으로 취급되어 상태가 초기화됩니다. 설정에서 지운 대상의 상태는 자동으로 정리됩니다.
 
 ## 알림 메시지 형식
 
+한 번의 실행에서 **상태가 바뀐 대상만 모아 텔레그램 메시지 하나로** 보냅니다. 상태가 그대로인 대상(계속 정상, 계속 장애)은 포함되지 않습니다.
 시각은 `ALERT_TIMEZONE`(기본 `Asia/Seoul`, 즉 KST) 기준 `YYYY-MM-DD HH:MM:SS`입니다.
 
-**장애 감지**
+**장애만 있을 때**
 
 ```
-💀 헬스체크 비정상 감지!
-• URL: https://api.example.com/health
-• http code : 503
+💀 헬스체크 비정상 감지! (2건)
 • 발생 시각: 2026-11-28 10:30:25
+
+1) URL: https://api.example.com/health
+   http code : 503
+2) URL: https://www.example.com
+   오류 : timeout after 15s
 ```
 
-**장애 지속** (`reminder_minutes`를 설정한 경우)
+**복구만 있을 때**
 
 ```
-⚠️ 헬스체크 비정상 지속!
+✅ 헬스체크 정상 복구! (1건)
+• 복구 시각: 2026-11-28 12:07:10
+
+1) URL: https://api.example.com/health
+   http code : 200 · 장애 시간: 2시간
+```
+
+**장애 지속 재알림만 있을 때** (`reminder_minutes`를 설정한 경우)
+
+```
+⚠️ 헬스체크 비정상 지속! (1건)
+• 확인 시각: 2026-11-28 13:07:10
+
+1) URL: https://api.example.com/health
+   http code : 503 · 지속 시간: 3시간
+```
+
+**여러 종류가 섞였을 때**
+
+```
+📋 헬스체크 결과 (2026-11-28 12:07:10)
+
+💀 비정상 (1건)
+• URL: https://api.example.com/orders
+  http code : 502
+
+✅ 복구 (1건)
 • URL: https://api.example.com/health
-• http code : 503
-• 발생 시각: 2026-11-28 10:30:25
-• 지속 시간: 3시간
+  http code : 200 · 장애 시간: 2시간
 ```
 
-**복구**
+섞인 경우 순서는 비정상 → 비정상 지속 → 복구입니다.
 
-```
-✅ 헬스체크 정상 복구!
-• URL: https://api.example.com/health
-• http code : 200
-• 복구 시각: 2026-11-28 12:30:25
-• 장애 시간: 2시간
-```
-
-- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `• http code` 대신 `• 오류 : timeout after 15s`처럼 원인을 표시합니다.
-- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `• http code : 200 (expected text not found in response body)`
-- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다.
-- `발생 시각`은 처음 실패가 감지된 실행 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
+- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `http code` 대신 `오류 : timeout after 15s`처럼 원인을 표시합니다.
+- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `http code : 200 (expected text not found in response body)`
+- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다. `show_url: false`인 대상은 `대상: <name>`으로 표시됩니다.
+- 장애만 있을 때의 `발생 시각`은 가장 먼저 실패가 감지된 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
+- 텔레그램 메시지 길이 제한(4096자)을 넘으면 여러 메시지로 나눠 보냅니다. 이어지는 메시지는 제목 끝에 `(계속)`이 붙고, 섞인 경우엔 해당 구역 제목도 다시 표시됩니다.
 
 ## 결과 리포트 API
 
@@ -168,6 +206,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
       "response_ms": 182,
       "attempts": 1,
       "error": null,
+      "rate_limited": false,
       "state": "up",
       "consecutive_failures": 0,
       "down_since": null,
@@ -182,6 +221,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
       "response_ms": 95,
       "attempts": 3,
       "error": "unexpected status 503",
+      "rate_limited": false,
       "state": "down",
       "consecutive_failures": 1,
       "down_since": "2026-11-28T03:07:12Z",
@@ -199,6 +239,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 | `error` | 실패 이유. 성공이면 `null` |
 | `state` | 알림 기준 상태 `up` / `down` (`alert_after` 반영) |
 | `consecutive_failures` | 연속 실패한 실행 횟수 |
+| `rate_limited` | 끝까지 `429`를 받아 `treat_429_as: "up"`으로 정상 처리됐으면 `true` |
 | `event` | 이번 실행에서 보낸 알림 종류 `down` / `still_down` / `recovered`, 없으면 `null` |
 
 - `url`은 쿼리 파라미터를 붙이기 전의 원래 주소입니다. 헤더·바디는 보내지 않습니다.

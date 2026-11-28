@@ -58,19 +58,28 @@ docs/                               # 한국어 가이드
 
 ## 알림 예시
 
+실행 한 번에 상태가 바뀐 대상만 모아 메시지 하나로 보냅니다.
+
 ```
-💀 헬스체크 비정상 감지!
-• URL: https://api.example.com/health
-• http code : 503
+💀 헬스체크 비정상 감지! (2건)
 • 발생 시각: 2026-11-28 10:30:25
+
+1) URL: https://api.example.com/health
+   http code : 503
+2) URL: https://www.example.com
+   오류 : timeout after 15s
 ```
 
 ```
-✅ 헬스체크 정상 복구!
+📋 헬스체크 결과 (2026-11-28 12:07:10)
+
+💀 비정상 (1건)
+• URL: https://api.example.com/orders
+  http code : 502
+
+✅ 복구 (1건)
 • URL: https://api.example.com/health
-• http code : 200
-• 복구 시각: 2026-11-28 12:30:25
-• 장애 시간: 2시간
+  http code : 200 · 장애 시간: 2시간
 ```
 
 시각은 한국 시간(KST) 기준입니다. URL은 비공개 텔레그램 채팅에만 표시되고 Actions 로그에는 남지 않습니다. 형식 전체는 [설정 레퍼런스](docs/configuration.md#알림-메시지-형식)에 있습니다.
