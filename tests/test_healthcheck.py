@@ -1,0 +1,240 @@
+"""Tests for scripts/healthcheck.py. Run: python3 -m unittest discover -s tests"""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import healthcheck as hc  # noqa: E402
+
+
+class Handler(BaseHTTPRequestHandler):
+    last_request: dict = {}
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        Handler.last_request = {
+            "method": self.command,
+            "path": self.path,
+            "headers": dict(self.headers),
+            "body": body,
+        }
+
+    def _respond(self):
+        self._record()
+        if self.path.startswith("/fail"):
+            code, text = 503, "down"
+        elif self.path.startswith("/redirect"):
+            self.send_response(302)
+            self.send_header("Location", "/ok")
+            self.end_headers()
+            return
+        else:
+            code, text = 200, '{"status":"ok"}'
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(text.encode())
+
+    do_GET = do_POST = do_HEAD = _respond
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def targets(self, items, defaults=None):
+        cfg = {"defaults": {"retries": 0, "retry_delay": 0, **(defaults or {})}, "targets": items}
+        return hc.load_targets(json.dumps(cfg), "secret")
+
+
+class ConfigTests(Base):
+    def test_list_form_and_defaults(self):
+        ts = hc.load_targets(json.dumps([{"name": "a", "url": "https://example.com"}]), "")
+        self.assertEqual(ts[0].method, "GET")
+        self.assertEqual(ts[0].retries, 2)
+
+    def test_status_spec(self):
+        self.assertEqual(hc.parse_status_spec(["2xx", 404, "300-302"]), [(200, 299), (404, 404), (300, 302)])
+        with self.assertRaises(hc.ConfigError):
+            hc.parse_status_spec("abc")
+
+    def test_invalid(self):
+        bad = [
+            [{"name": "a"}],
+            [{"name": "a", "url": "ftp://x"}],
+            [{"name": "a", "url": "https://x.io", "method": "GET", "json": {}}],
+            [{"name": "a", "url": "https://x.io", "method": "HEAD", "expected_body_contains": "x"}],
+            [{"name": "a", "url": "https://x.io"}, {"name": "a", "url": "https://y.io"}],
+            [{"name": "a", "url": "https://x.io", "method": "TRACE"}],
+        ]
+        for cfg in bad:
+            with self.assertRaises(hc.ConfigError, msg=cfg):
+                hc.load_targets(json.dumps(cfg), "")
+        with self.assertRaises(hc.ConfigError):
+            hc.load_targets("{not json", "")
+
+    def test_disabled_skipped(self):
+        ts = hc.load_targets(json.dumps([
+            {"name": "a", "url": "https://x.io", "enabled": False},
+            {"name": "b", "url": "https://y.io"},
+        ]), "")
+        self.assertEqual([t.name for t in ts], ["b"])
+
+
+class CheckTests(Base):
+    def test_get_with_params_and_headers(self):
+        t = self.targets([{"name": "g", "url": self.base + "/ok?a=1", "params": {"b": "2", "c": ["x", "y"]},
+                           "headers": {"X-Token": "abcd"}, "expected_body_contains": "ok"}])[0]
+        r = hc.check(t, "ua")
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(Handler.last_request["path"], "/ok?a=1&b=2&c=x&c=y")
+        self.assertEqual(Handler.last_request["headers"]["X-Token"], "abcd")
+
+    def test_head(self):
+        t = self.targets([{"name": "h", "url": self.base + "/ok", "method": "HEAD"}])[0]
+        r = hc.check(t, "ua")
+        self.assertTrue(r.ok)
+        self.assertEqual(Handler.last_request["method"], "HEAD")
+
+    def test_post_json_and_form(self):
+        t = self.targets([{"name": "p", "url": self.base + "/ok", "method": "POST", "json": {"k": "v"}}])[0]
+        self.assertTrue(hc.check(t, "ua").ok)
+        self.assertEqual(json.loads(Handler.last_request["body"]), {"k": "v"})
+        self.assertEqual(Handler.last_request["headers"]["Content-Type"], "application/json")
+
+        t = self.targets([{"name": "f", "url": self.base + "/ok", "method": "POST", "form": {"a": "1"}}])[0]
+        self.assertTrue(hc.check(t, "ua").ok)
+        self.assertEqual(Handler.last_request["body"], "a=1")
+
+    def test_failures(self):
+        t = self.targets([{"name": "f", "url": self.base + "/fail"}])[0]
+        r = hc.check(t, "ua")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.status, 503)
+
+        t = self.targets([{"name": "f", "url": self.base + "/fail", "expected_status": [503]}])[0]
+        self.assertTrue(hc.check(t, "ua").ok)
+
+        t = self.targets([{"name": "k", "url": self.base + "/ok", "expected_body_contains": "nope"}])[0]
+        self.assertFalse(hc.check(t, "ua").ok)
+
+        t = self.targets([{"name": "c", "url": "http://127.0.0.1:1/", "timeout": 2}])[0]
+        r = hc.check(t, "ua")
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.status)
+
+    def test_retries(self):
+        t = self.targets([{"name": "f", "url": self.base + "/fail", "retries": 2}])[0]
+        self.assertEqual(hc.check(t, "ua").attempts, 3)
+
+    def test_redirects(self):
+        t = self.targets([{"name": "r", "url": self.base + "/redirect", "expected_status": [200]}])[0]
+        self.assertTrue(hc.check(t, "ua").ok)
+        t = self.targets([{"name": "r", "url": self.base + "/redirect", "expected_status": [302],
+                           "follow_redirects": False}])[0]
+        self.assertTrue(hc.check(t, "ua").ok)
+
+
+class StateTests(Base):
+    def _result(self, t, ok):
+        return hc.Result(t, ok, 200 if ok else 503, 10, "" if ok else "unexpected status 503", 1)
+
+    def test_transitions(self):
+        t = self.targets([{"name": "s", "url": "https://x.io"}])[0]
+        state = {"version": 1, "targets": {}}
+        self.assertEqual(hc.apply_results(state, [self._result(t, True)], 0), [])
+        ev = hc.apply_results(state, [self._result(t, False)], 100)
+        self.assertEqual([e.kind for e in ev], ["down"])
+        self.assertEqual(hc.apply_results(state, [self._result(t, False)], 200), [])  # no spam
+        ev = hc.apply_results(state, [self._result(t, True)], 400)
+        self.assertEqual([e.kind for e in ev], ["recovered"])
+        self.assertEqual(ev[0].down_since, 100)
+
+    def test_alert_after_and_reminder(self):
+        t = self.targets([{"name": "s", "url": "https://x.io", "alert_after": 2, "reminder_minutes": 10}])[0]
+        state = {"version": 1, "targets": {}}
+        self.assertEqual(hc.apply_results(state, [self._result(t, False)], 0), [])
+        self.assertEqual([e.kind for e in hc.apply_results(state, [self._result(t, False)], 300)], ["down"])
+        self.assertEqual(state["targets"][t.key]["down_since"], 0)
+        self.assertEqual(hc.apply_results(state, [self._result(t, False)], 600), [])
+        self.assertEqual([e.kind for e in hc.apply_results(state, [self._result(t, False)], 900)], ["still_down"])
+
+    def test_blip_below_threshold_is_silent(self):
+        t = self.targets([{"name": "s", "url": "https://x.io", "alert_after": 2}])[0]
+        state = {"version": 1, "targets": {}}
+        hc.apply_results(state, [self._result(t, False)], 0)
+        self.assertEqual(hc.apply_results(state, [self._result(t, True)], 300), [])
+
+    def test_state_has_no_secrets(self):
+        t = self.targets([{"name": "s", "url": "https://secret-host.example/path?token=zzzz"}])[0]
+        state = {"version": 1, "targets": {}}
+        hc.apply_results(state, [self._result(t, False)], 0)
+        dumped = json.dumps(state)
+        self.assertNotIn("secret-host", dumped)
+        self.assertNotIn("zzzz", dumped)
+
+    def test_removed_targets_forgotten(self):
+        t = self.targets([{"name": "s", "url": "https://x.io"}])[0]
+        state = {"version": 1, "targets": {"old": {"status": "down"}}}
+        hc.apply_results(state, [self._result(t, True)], 0)
+        self.assertNotIn("old", state["targets"])
+
+
+class OutputTests(Base):
+    def test_redaction_and_messages(self):
+        t = self.targets([{"name": "<api>", "url": "https://secret-host.example/x"}])[0]
+        self.assertNotIn("secret-host", hc.REDACT.clean("error for https://secret-host.example/x and secret-host.example"))
+        r = hc.Result(t, False, None, 5, "connection error", 3)
+        msgs = hc.build_messages([hc.Event("down", r, 0)], 60, None)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("&lt;api&gt;", msgs[0])
+        self.assertNotIn("secret-host", msgs[0])  # show_url defaults to false
+
+    def test_main_dry_run_does_not_leak(self):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [
+            {"name": "ok", "url": self.base + "/ok"},
+            {"name": "bad", "url": self.base + "/fail"},
+        ]})
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"TARGETS_JSON": cfg}), \
+                mock.patch("sys.stdout") as out:
+            state = os.path.join(d, "state.json")
+            code = hc.main(["--dry-run", "--state", state])
+            printed = "".join(c.args[0] for c in out.write.call_args_list)
+            self.assertEqual(code, 0)
+            self.assertIn("장애 발생", printed)
+            self.assertNotIn("127.0.0.1", printed)
+            with open(state) as f:
+                self.assertEqual(len(json.load(f)["targets"]), 2)
+
+    def test_send_failure_keeps_state(self):
+        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_telegram", side_effect=RuntimeError("boom")), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            state = os.path.join(d, "state.json")
+            self.assertEqual(hc.main(["--state", state]), 2)
+            self.assertFalse(os.path.exists(state))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""Periodic health checker with Telegram alerts.
+
+Designed to run in GitHub Actions on a PUBLIC repository:
+- Targets (URLs, headers, params, bodies) come from a secret (TARGETS_JSON),
+  never from a committed file.
+- URLs and other sensitive values are never written to stdout/stderr.
+  On GitHub Actions they are additionally registered with ::add-mask::.
+- State (up/down, consecutive failures) is stored in a small JSON file that
+  contains only HMAC-hashed target keys, counters and timestamps, so it is
+  safe even if the cache that stores it is read by someone else.
+
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+
+STATE_VERSION = 1
+ALLOWED_METHODS = {"HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+DEFAULTS: dict[str, Any] = {
+    "method": "GET",
+    "timeout": 10,
+    "retries": 2,
+    "retry_delay": 3,
+    "expected_status": ["200-399"],
+    "follow_redirects": True,
+    "verify_ssl": True,
+    "alert_after": 1,
+    "reminder_minutes": 0,
+    "show_url": False,
+    "enabled": True,
+}
+TELEGRAM_MAX_LEN = 4000
+IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+class ConfigError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Redaction / masking
+# --------------------------------------------------------------------------
+
+class Redactor:
+    """Collects sensitive strings and removes them from anything we log."""
+
+    def __init__(self) -> None:
+        self._values: set[str] = set()
+
+    def add(self, value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, (dict, list)):
+            items = value.values() if isinstance(value, dict) else value
+            for v in items:
+                self.add(v)
+            return
+        text = str(value)
+        if len(text) < 4:  # too short to be meaningful, and masking it would wreck logs
+            return
+        for part in text.splitlines():
+            part = part.strip()
+            if len(part) >= 4 and part not in self._values:
+                self._values.add(part)
+                if IN_ACTIONS:
+                    # Tells the runner to replace this value with *** in all later output.
+                    print(f"::add-mask::{part}", flush=True)
+
+    def add_url(self, url: str) -> None:
+        self.add(url)
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return
+        self.add(parsed.hostname)
+        self.add(parsed.netloc)
+        if parsed.path and parsed.path != "/":
+            self.add(parsed.path)
+        for _, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            self.add(v)
+
+    def clean(self, text: str) -> str:
+        # Longest first so that a URL is removed before its hostname.
+        for value in sorted(self._values, key=len, reverse=True):
+            text = text.replace(value, "***")
+        return text
+
+
+REDACT = Redactor()
+
+
+def log(msg: str) -> None:
+    print(REDACT.clean(msg), flush=True)
+
+
+def warn(msg: str) -> None:
+    msg = REDACT.clean(msg)
+    if IN_ACTIONS:
+        print(f"::warning::{msg}", flush=True)
+    else:
+        print(f"WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def error(msg: str) -> None:
+    msg = REDACT.clean(msg)
+    if IN_ACTIONS:
+        print(f"::error::{msg}", flush=True)
+    else:
+        print(f"ERROR: {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+@dataclass
+class Target:
+    name: str
+    url: str
+    method: str
+    params: dict[str, Any]
+    headers: dict[str, str]
+    body: bytes | None
+    expected_status: list[tuple[int, int]]
+    expected_body_contains: str | None
+    max_response_ms: int | None
+    timeout: float
+    retries: int
+    retry_delay: float
+    follow_redirects: bool
+    verify_ssl: bool
+    alert_after: int
+    reminder_minutes: int
+    show_url: bool
+    key: str = ""
+
+    def full_url(self) -> str:
+        if not self.params:
+            return self.url
+        parts = urllib.parse.urlsplit(self.url)
+        extra = urllib.parse.urlencode(self.params, doseq=True)
+        query = f"{parts.query}&{extra}" if parts.query else extra
+        return urllib.parse.urlunsplit(parts._replace(query=query))
+
+
+def parse_status_spec(spec: Any) -> list[tuple[int, int]]:
+    """Accepts 200, "200", "2xx", "200-299" or a list of those."""
+    items = spec if isinstance(spec, list) else [spec]
+    ranges: list[tuple[int, int]] = []
+    for item in items:
+        s = str(item).strip().lower()
+        if re.fullmatch(r"\d{3}", s):
+            ranges.append((int(s), int(s)))
+        elif re.fullmatch(r"[1-5]xx", s):
+            base = int(s[0]) * 100
+            ranges.append((base, base + 99))
+        elif re.fullmatch(r"\d{3}\s*-\s*\d{3}", s):
+            lo, hi = (int(x) for x in s.split("-"))
+            ranges.append((min(lo, hi), max(lo, hi)))
+        else:
+            raise ConfigError(f"invalid expected_status value: {item!r}")
+    if not ranges:
+        raise ConfigError("expected_status must not be empty")
+    return ranges
+
+
+def _as_int(value: Any, field_name: str, name: str, minimum: int = 0) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        raise ConfigError(f"target '{name}': {field_name} must be an integer") from None
+    if v < minimum:
+        raise ConfigError(f"target '{name}': {field_name} must be >= {minimum}")
+    return v
+
+
+def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> Target | None:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"target #{index + 1} must be an object")
+    merged = {**DEFAULTS, **defaults, **raw}
+    # headers from defaults and target are merged, not replaced
+    merged["headers"] = {**(defaults.get("headers") or {}), **(raw.get("headers") or {})}
+
+    name = str(merged.get("name") or f"target-{index + 1}").strip()
+    url = merged.get("url")
+    if not url or not isinstance(url, str):
+        raise ConfigError(f"target '{name}': url is required")
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        raise ConfigError(f"target '{name}': url must start with http:// or https://")
+
+    # Register secrets for masking as early as possible.
+    REDACT.add_url(url)
+    REDACT.add(merged.get("headers"))
+    REDACT.add(merged.get("params"))
+
+    if not merged.get("enabled", True):
+        return None
+
+    method = str(merged.get("method", "GET")).upper()
+    if method not in ALLOWED_METHODS:
+        raise ConfigError(f"target '{name}': unsupported method {method}")
+
+    params = merged.get("params") or {}
+    if not isinstance(params, dict):
+        raise ConfigError(f"target '{name}': params must be an object")
+
+    headers = {str(k): str(v) for k, v in (merged.get("headers") or {}).items()}
+
+    body: bytes | None = None
+    body_fields = [k for k in ("json", "form", "body") if raw.get(k) is not None]
+    if len(body_fields) > 1:
+        raise ConfigError(f"target '{name}': use only one of json / form / body")
+    if body_fields:
+        if method in ("HEAD", "GET"):
+            raise ConfigError(f"target '{name}': {method} requests cannot have a body (use params)")
+        kind = body_fields[0]
+        value = raw[kind]
+        REDACT.add(value)
+        lower_headers = {k.lower() for k in headers}
+        if kind == "json":
+            body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            if "content-type" not in lower_headers:
+                headers["Content-Type"] = "application/json"
+        elif kind == "form":
+            if not isinstance(value, dict):
+                raise ConfigError(f"target '{name}': form must be an object")
+            body = urllib.parse.urlencode(value, doseq=True).encode("utf-8")
+            if "content-type" not in lower_headers:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            body = str(value).encode("utf-8")
+
+    contains = merged.get("expected_body_contains")
+    if contains is not None and method == "HEAD":
+        raise ConfigError(f"target '{name}': expected_body_contains cannot be used with HEAD")
+
+    max_ms = merged.get("max_response_ms")
+    try:
+        timeout = float(merged.get("timeout"))
+        retry_delay = float(merged.get("retry_delay"))
+    except (TypeError, ValueError):
+        raise ConfigError(f"target '{name}': timeout / retry_delay must be numbers") from None
+    if timeout <= 0:
+        raise ConfigError(f"target '{name}': timeout must be > 0")
+
+    return Target(
+        name=name,
+        url=url,
+        method=method,
+        params=params,
+        headers=headers,
+        body=body,
+        expected_status=parse_status_spec(merged.get("expected_status")),
+        expected_body_contains=str(contains) if contains is not None else None,
+        max_response_ms=_as_int(max_ms, "max_response_ms", name, 1) if max_ms is not None else None,
+        timeout=timeout,
+        retries=_as_int(merged.get("retries"), "retries", name),
+        retry_delay=max(retry_delay, 0.0),
+        follow_redirects=bool(merged.get("follow_redirects")),
+        verify_ssl=bool(merged.get("verify_ssl")),
+        alert_after=_as_int(merged.get("alert_after"), "alert_after", name, 1),
+        reminder_minutes=_as_int(merged.get("reminder_minutes"), "reminder_minutes", name),
+        show_url=bool(merged.get("show_url")),
+    )
+
+
+def load_targets(raw_text: str, key_secret: str) -> list[Target]:
+    if not raw_text or not raw_text.strip():
+        raise ConfigError("TARGETS_JSON is empty")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        # The message only contains position info, never the content.
+        raise ConfigError(f"TARGETS_JSON is not valid JSON (line {exc.lineno}, column {exc.colno})") from None
+
+    if isinstance(data, list):
+        defaults, raw_targets = {}, data
+    elif isinstance(data, dict):
+        defaults = data.get("defaults") or {}
+        raw_targets = data.get("targets")
+        if not isinstance(defaults, dict):
+            raise ConfigError("'defaults' must be an object")
+    else:
+        raise ConfigError("TARGETS_JSON must be a list or an object with 'targets'")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ConfigError("no targets defined")
+
+    # First pass: register every URL for masking before anything can be logged.
+    for raw in raw_targets:
+        if isinstance(raw, dict) and isinstance(raw.get("url"), str):
+            REDACT.add_url(raw["url"])
+
+    targets: list[Target] = []
+    names: set[str] = set()
+    for i, raw in enumerate(raw_targets):
+        t = build_target(raw, defaults, i)
+        if t is None:
+            continue
+        if t.name in names:
+            raise ConfigError(f"duplicate target name '{t.name}'")
+        names.add(t.name)
+        t.key = target_key(t, key_secret)
+        targets.append(t)
+    if not targets:
+        raise ConfigError("all targets are disabled")
+    return targets
+
+
+def target_key(t: Target, secret: str) -> str:
+    material = f"{t.name}\n{t.method}\n{t.url}".encode("utf-8")
+    if secret:
+        return hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()[:24]
+    return hashlib.sha256(material).hexdigest()[:24]
+
+
+# --------------------------------------------------------------------------
+# HTTP checks
+# --------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # type: ignore[override]
+        return None
+
+
+@dataclass
+class Result:
+    target: Target
+    ok: bool
+    status: int | None = None
+    elapsed_ms: int | None = None
+    error: str = ""  # may contain sensitive details: only goes to Telegram
+    attempts: int = 0
+
+
+def _status_ok(status: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(lo <= status <= hi for lo, hi in ranges)
+
+
+def check_once(t: Target, user_agent: str) -> Result:
+    headers = {"User-Agent": user_agent, **t.headers}
+    req = urllib.request.Request(t.full_url(), data=t.body, headers=headers, method=t.method)
+
+    handlers: list[urllib.request.BaseHandler] = []
+    ctx = ssl.create_default_context()
+    if not t.verify_ssl:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    if not t.follow_redirects:
+        handlers.append(_NoRedirect())
+    opener = urllib.request.build_opener(*handlers)
+
+    start = time.monotonic()
+    status: int | None = None
+    body = b""
+    try:
+        with opener.open(req, timeout=t.timeout) as resp:
+            status = resp.status
+            if t.expected_body_contains is not None:
+                body = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:  # non-2xx: still a valid HTTP response
+        status = exc.code
+        if t.expected_body_contains is not None:
+            try:
+                body = exc.read(2 * 1024 * 1024)
+            except Exception:
+                body = b""
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        return Result(t, False, None, _ms(start), f"connection error: {reason}")
+    except TimeoutError:
+        return Result(t, False, None, _ms(start), f"timeout after {t.timeout:g}s")
+    except (ssl.SSLError, OSError) as exc:
+        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
+    except Exception as exc:  # defensive: never crash the whole run
+        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
+
+    elapsed = _ms(start)
+    if not _status_ok(status, t.expected_status):
+        return Result(t, False, status, elapsed, f"unexpected status {status}")
+    if t.expected_body_contains is not None:
+        text = body.decode("utf-8", errors="replace")
+        if t.expected_body_contains not in text:
+            return Result(t, False, status, elapsed, "expected text not found in response body")
+    if t.max_response_ms is not None and elapsed > t.max_response_ms:
+        return Result(t, False, status, elapsed, f"slow response: {elapsed}ms > {t.max_response_ms}ms")
+    return Result(t, True, status, elapsed)
+
+
+def _ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
+def check(t: Target, user_agent: str) -> Result:
+    result = Result(t, False)
+    for attempt in range(1, t.retries + 2):
+        result = check_once(t, user_agent)
+        result.attempts = attempt
+        if result.ok:
+            return result
+        if attempt <= t.retries:
+            time.sleep(t.retry_delay)
+    return result
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+def load_state(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("version") == STATE_VERSION:
+            data.setdefault("targets", {})
+            return data
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError):
+        warn("state file is unreadable, starting fresh")
+    return {"version": STATE_VERSION, "targets": {}}
+
+
+def save_state(path: str, state: dict[str, Any]) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+@dataclass
+class Event:
+    kind: str  # "down" | "still_down" | "recovered"
+    result: Result
+    down_since: float | None = None
+
+
+def apply_results(state: dict[str, Any], results: list[Result], now: float) -> list[Event]:
+    events: list[Event] = []
+    targets_state: dict[str, Any] = state["targets"]
+    active_keys = set()
+
+    for r in results:
+        t = r.target
+        active_keys.add(t.key)
+        s = targets_state.get(t.key) or {"status": "up", "fail_count": 0}
+        s["last_check"] = int(now)
+
+        if r.ok:
+            if s.get("status") == "down":
+                events.append(Event("recovered", r, s.get("down_since")))
+            s.update(status="up", fail_count=0)
+            s.pop("down_since", None)
+            s.pop("last_alert", None)
+        else:
+            s["fail_count"] = int(s.get("fail_count", 0)) + 1
+            if s.get("status") != "down":
+                s.setdefault("first_fail", int(now))
+                if s["fail_count"] >= t.alert_after:
+                    s["status"] = "down"
+                    s["down_since"] = s.pop("first_fail", int(now))
+                    s["last_alert"] = int(now)
+                    events.append(Event("down", r, s["down_since"]))
+            elif t.reminder_minutes > 0:
+                last = s.get("last_alert", s.get("down_since", now))
+                if now - last >= t.reminder_minutes * 60:
+                    s["last_alert"] = int(now)
+                    events.append(Event("still_down", r, s.get("down_since")))
+        if r.ok:
+            s.pop("first_fail", None)
+        targets_state[t.key] = s
+
+    # Forget targets that were removed from the config.
+    for key in list(targets_state):
+        if key not in active_keys:
+            del targets_state[key]
+    return events
+
+
+# --------------------------------------------------------------------------
+# Telegram
+# --------------------------------------------------------------------------
+
+def _tz():
+    name = os.environ.get("ALERT_TIMEZONE") or "Asia/Seoul"
+    if ZoneInfo is None:
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return timezone.utc
+
+
+def fmt_time(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    return datetime.fromtimestamp(ts, _tz()).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(max(seconds, 0))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}일")
+    if h:
+        parts.append(f"{h}시간")
+    if m:
+        parts.append(f"{m}분")
+    if not parts:
+        parts.append(f"{s}초")
+    return " ".join(parts)
+
+
+def format_event(ev: Event, now: float) -> str:
+    r, t = ev.result, ev.result.target
+    name = html.escape(t.name)
+    lines: list[str] = []
+    if ev.kind == "down":
+        lines.append(f"🔴 <b>장애 발생</b>: {name}")
+    elif ev.kind == "still_down":
+        lines.append(f"🟠 <b>장애 지속 중</b>: {name}")
+    else:
+        lines.append(f"🟢 <b>복구됨</b>: {name}")
+    if t.show_url:
+        lines.append(f"URL: <code>{html.escape(t.method)} {html.escape(t.url)}</code>")
+    if ev.kind in ("down", "still_down"):
+        lines.append(f"원인: {html.escape(r.error or 'unknown')}")
+        if r.status is not None:
+            lines.append(f"HTTP 상태: {r.status}")
+        lines.append(f"시도 횟수: {r.attempts}회")
+        if ev.down_since:
+            lines.append(f"장애 시작: {fmt_time(ev.down_since)}")
+            if ev.kind == "still_down":
+                lines.append(f"지속 시간: {fmt_duration(now - ev.down_since)}")
+    else:
+        lines.append(f"HTTP 상태: {r.status} ({r.elapsed_ms}ms)")
+        if ev.down_since:
+            lines.append(f"장애 시간: {fmt_duration(now - ev.down_since)}")
+    return "\n".join(lines)
+
+
+def build_messages(events: list[Event], now: float, run_url: str | None) -> list[str]:
+    if not events:
+        return []
+    blocks = [format_event(e, now) for e in events]
+    footer = f"\n\n🕒 {fmt_time(now)}"
+    if run_url:
+        footer += f'\n<a href="{html.escape(run_url)}">실행 로그</a>'
+    messages: list[str] = []
+    current = ""
+    for b in blocks:
+        candidate = f"{current}\n\n{b}" if current else b
+        if len(candidate) + len(footer) > TELEGRAM_MAX_LEN and current:
+            messages.append(current + footer)
+            current = b
+        else:
+            current = candidate
+    if current:
+        messages.append(current[: TELEGRAM_MAX_LEN - len(footer)] + footer)
+    return messages
+
+
+def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
+    api = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if thread_id:
+        payload["message_thread_id"] = int(thread_id)
+    data = json.dumps(payload).encode("utf-8")
+    last_err = ""
+    for attempt in range(3):
+        req = urllib.request.Request(api, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                if body.get("ok"):
+                    return
+                last_err = str(body.get("description", "unknown error"))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                last_err = f"HTTP {exc.code}: {body.get('description', '')}"
+                retry_after = (body.get("parameters") or {}).get("retry_after")
+                if exc.code == 429 and retry_after:
+                    time.sleep(min(int(retry_after), 30))
+                    continue
+                if 400 <= exc.code < 500:
+                    break  # bad token / chat id: retrying won't help
+            except Exception:
+                last_err = f"HTTP {exc.code}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Telegram send failed: {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def write_summary(results: list[Result], events: list[Event]) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    lines = ["## Health check", "", "| Target | Result | HTTP | Time | Attempts |", "|---|---|---|---|---|"]
+    for r in results:
+        icon = "✅" if r.ok else "❌"
+        lines.append(
+            f"| {r.target.name} | {icon} | {r.status if r.status is not None else '-'} | "
+            f"{r.elapsed_ms if r.elapsed_ms is not None else '-'}ms | {r.attempts} |"
+        )
+    if events:
+        lines += ["", "Alerts sent: " + ", ".join(f"{e.kind}({e.result.target.name})" for e in events)]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(REDACT.clean("\n".join(lines)) + "\n")
+
+
+def ping_heartbeat(url: str) -> None:
+    """Optional dead man's switch (e.g. healthchecks.io): proves this monitor itself is running."""
+    if not url:
+        return
+    REDACT.add_url(url)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=10):
+            pass
+    except Exception as exc:
+        warn(f"heartbeat ping failed: {type(exc).__name__}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Health check targets and alert via Telegram.")
+    p.add_argument("--config", help="read targets from this JSON file instead of $TARGETS_JSON")
+    p.add_argument("--state", default=os.environ.get("STATE_FILE", ".state/state.json"),
+                   help="path of the state file (default: .state/state.json)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the Telegram messages instead of sending them")
+    p.add_argument("--test-message", action="store_true",
+                   help="send a test message to Telegram and exit")
+    p.add_argument("--fail-on-down", action="store_true",
+                   help="exit with code 3 if any target is down")
+    p.add_argument("--workers", type=int, default=int(os.environ.get("CHECK_WORKERS", "8")))
+    args = p.parse_args(argv)
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    thread_id = os.environ.get("TELEGRAM_THREAD_ID", "").strip() or None
+    REDACT.add(token)
+    REDACT.add(chat_id)
+
+    if not args.dry_run and (not token or not chat_id):
+        error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required (or use --dry-run)")
+        return 1
+
+    run_url = None
+    if IN_ACTIONS and os.environ.get("GITHUB_RUN_ID"):
+        run_url = (f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+                   f"{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+
+    def deliver(messages: list[str]) -> bool:
+        ok = True
+        for m in messages:
+            if args.dry_run:
+                print("----- telegram message (dry-run) -----")
+                print(m)
+                continue
+            try:
+                send_telegram(token, chat_id, m, thread_id)
+            except Exception as exc:
+                error(str(exc))
+                ok = False
+        return ok
+
+    if args.test_message:
+        msg = f"✅ <b>uptime-notifier</b> 테스트 메시지입니다.\n🕒 {fmt_time(time.time())}"
+        if not deliver([msg]):
+            return 2
+        log("Test message sent.")
+        return 0
+
+    try:
+        if args.config:
+            with open(args.config, encoding="utf-8") as f:
+                raw = f.read()
+        else:
+            raw = os.environ.get("TARGETS_JSON", "")
+        targets = load_targets(raw, token)
+    except (ConfigError, OSError) as exc:
+        error(f"config error: {exc}")
+        return 1
+
+    ua = os.environ.get("CHECK_USER_AGENT", "uptime-notifier/1.0 (+GitHub Actions)")
+    log(f"Checking {len(targets)} target(s)...")
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        results = list(pool.map(lambda t: check(t, ua), targets))
+
+    for r in results:
+        if r.ok:
+            log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts})")
+        else:
+            # Error details may include hostnames; REDACT removes known values.
+            log(f"  [DOWN] {r.target.name}: {r.error} (attempts: {r.attempts})")
+
+    now = time.time()
+    state = load_state(args.state)
+    events = apply_results(state, results, now)
+    messages = build_messages(events, now, run_url)
+
+    sent_ok = deliver(messages)
+    if not sent_ok:
+        # Do not persist transitions we failed to announce: next run retries the alert.
+        error("alerts could not be delivered; state not updated")
+        write_summary(results, [])
+        return 2
+
+    save_state(args.state, state)
+    write_summary(results, events)
+    down = sum(1 for r in results if not r.ok)
+    log(f"Done: {len(results) - down} up, {down} down, {len(events)} alert(s).")
+    if not args.dry_run:
+        ping_heartbeat(os.environ.get("HEARTBEAT_URL", "").strip())
+    if args.fail_on_down and down:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
