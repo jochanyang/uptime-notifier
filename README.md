@@ -22,9 +22,10 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 
 ## 빠른 시작
 
-1. 텔레그램 봇을 만들고 채팅 ID를 확인합니다. → [설치 가이드](docs/setup.md#1-텔레그램-봇-만들기)
+1. 텔레그램 봇 토큰과 알림 받을 채팅 ID를 준비합니다.
 2. 체크할 대상을 JSON으로 작성합니다. → [설정 레퍼런스](docs/configuration.md), [예시](examples/targets.example.json)
-3. 저장소 **Settings → Secrets and variables → Actions**에 시크릿을 등록합니다.
+   - 대상 `name`은 공개 로그에 찍히니 중립적인 이름(`web`, `api-1`)으로 짓고, URL은 로그에 남지 않습니다.
+3. 저장소 **Settings → Secrets and variables → Actions**의 **Secrets 탭**(Variables 탭 아님)에 등록합니다. `TARGETS_JSON`은 `jq -c . targets.json`으로 한 줄로 압축해서 넣으세요.
 
    | 이름 | 필수 | 내용 |
    |---|---|---|
@@ -36,12 +37,14 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
    | `HEARTBEAT_URL` | | 하트비트 핑 URL (예: healthchecks.io) |
 
-4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다.
-5. 이후엔 매시간 7분(UTC 기준, 한국 시간도 매시 7분)에 자동으로 실행됩니다.
+4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 체크 없이 실행하면 전체 상태 요약이 옵니다.
+5. 이후엔 매시간 7분에 자동으로 실행되고, 매일 09시·17시(KST)에 상태 요약이 옵니다.
+
+선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `REPORT_MODE`(기본 `always`).
 
 ## 문서
 
-- [설치 가이드](docs/setup.md): 봇 생성, 채팅 ID 확인, 시크릿 등록, 첫 실행
+- [설치 가이드](docs/setup.md): 대상 작성, 시크릿 등록, 첫 실행
 - [설정 레퍼런스](docs/configuration.md): `TARGETS_JSON` 형식과 필드, 예시
 - [로컬 테스트](docs/local-testing.md): 내 PC에서 실행하고 단위 테스트 돌리기
 - [운영 및 보안 가이드](docs/operations.md): cron 한계, 비용, 공개 저장소 보안 체크리스트, 문제 해결

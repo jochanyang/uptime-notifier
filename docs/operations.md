@@ -105,6 +105,9 @@ GitHub Actions가 멈추거나, 워크플로가 비활성화되거나, 시크릿
 | `Telegram send failed: HTTP 400: chat not found` | 채팅 ID 오류, 또는 봇에 먼저 메시지를 보내지 않음 / 그룹에서 봇이 빠짐 |
 | `Telegram send failed: HTTP 403: bot was blocked` | 1:1 채팅에서 봇을 차단함 |
 | 대상은 정상인데 계속 `DOWN` | 서버 방화벽·WAF(Cloudflare 등)가 GitHub 러너 IP(해외 데이터센터)를 차단하는지 확인. 헬스체크 경로만 허용하거나 인증 헤더로 통과시키기 |
+| 정부·공공기관 사이트만 타임아웃/연결 실패 | 공공기관 사이트는 해외 IP 접속을 막는 경우가 많습니다. GitHub 러너는 해외(주로 미국)에 있어서 이런 사이트는 체크할 수 없습니다. 내 서버에서 그 사이트를 호출하는 중계 API를 만들어 그걸 체크하거나, 대상에서 빼세요 |
+| www가 SNS 등 외부로 리다이렉트되고 429/403이 남 | 외부 사이트의 응답으로 판단 중입니다. `follow_redirects: false` + `expected_status: [301, 302, 307, 308]`로 내 서버까지만 확인 → [예시](configuration.md#리다이렉트-자체를-확인-리다이렉트-대상은-체크하지-않음) |
+| `TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required` | 시크릿이 빈 값. Variables 탭이 아니라 **Secrets 탭**의 Repository secrets에 정확한 이름으로 넣었는지 확인 |
 | `unexpected status 429` / `rate limited` | 대상 서버가 요청을 제한함. 기본(`treat_429_as: "up"`)으론 장애로 안 봄. [429 처리](configuration.md#429-요청-너무-많음-처리) 참고 |
 | 로그에 `]`, `{` 같은 문자까지 `***`로 보임 | `TARGETS_JSON`을 여러 줄로 등록하면 GitHub이 줄마다 마스킹함. `jq -c`로 한 줄로 압축해 다시 등록 |
 | `HEAD` 요청만 실패(405) | 서버가 HEAD를 지원하지 않음 → `GET` 사용 |

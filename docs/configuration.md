@@ -330,6 +330,23 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 }
 ```
 
+### POST 조회 API + 날짜 범위
+
+검색·조회 API처럼 바디에 기간 조건이 필요한 경우, `endDate`를 먼 미래로 두면 시간이 지나도 고칠 필요가 없습니다. 결과는 적게 받도록 `size` 같은 값을 줄여 두면 서버 부담도 적습니다.
+
+```json
+{
+  "name": "search-api",
+  "url": "https://api.example.com/v1/search",
+  "method": "POST",
+  "headers": { "X-Api-Key": "xxxxx" },
+  "json": { "keyword": "test", "startDate": "2020-01-01", "endDate": "2099-12-31", "page": 1, "size": 1 },
+  "expected_status": [200]
+}
+```
+
+응답에 특정 값이 있어야 정상으로 보고 싶다면 `expected_body_contains`를 함께 쓰세요(예: `"\"resultCode\":\"00\""`).
+
 ### 원문 바디 (XML 등)
 
 ```json
