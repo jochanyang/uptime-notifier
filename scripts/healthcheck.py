@@ -547,51 +547,100 @@ def fmt_duration(seconds: float) -> str:
 def _target_label(t: Target) -> str:
     # Full URL goes only to the private Telegram chat, never to the Actions log.
     if t.show_url:
-        return f"• URL: {html.escape(t.full_url())}"
-    return f"• 대상: {html.escape(t.name)}"
+        return f"URL: {html.escape(t.full_url())}"
+    return f"대상: {html.escape(t.name)}"
 
 
-def _status_line(r: Result) -> str:
+def _status_text(r: Result) -> str:
     if r.status is not None:
-        line = f"• http code : {r.status}"
+        text = f"http code : {r.status}"
         if not r.ok and r.error and not r.error.startswith("unexpected status"):
-            line += f" ({html.escape(r.error)})"  # e.g. body check or slow response
-        return line
-    return f"• 오류 : {html.escape(r.error or 'unknown')}"
+            text += f" ({html.escape(r.error)})"  # e.g. body check or slow response
+        return text
+    return f"오류 : {html.escape(r.error or 'unknown')}"
 
 
-def format_event(ev: Event, now: float) -> str:
-    r, t = ev.result, ev.result.target
-    if ev.kind == "down":
-        lines = [
-            "💀 헬스체크 비정상 감지!",
-            _target_label(t),
-            _status_line(r),
-            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
+def _duration_suffix(ev: Event, now: float) -> str:
+    if ev.down_since is None:
+        return ""
+    if ev.kind == "recovered":
+        return f" · 장애 시간: {fmt_duration(now - ev.down_since)}"
+    if ev.kind == "still_down":
+        return f" · 지속 시간: {fmt_duration(now - ev.down_since)}"
+    return ""
+
+
+# Order in which kinds appear, with (single-kind title, time label, mixed-section title).
+_KINDS = {
+    "down": ("💀 헬스체크 비정상 감지!", "발생 시각", "💀 비정상"),
+    "still_down": ("⚠️ 헬스체크 비정상 지속!", "확인 시각", "⚠️ 비정상 지속"),
+    "recovered": ("✅ 헬스체크 정상 복구!", "복구 시각", "✅ 복구"),
+}
+
+
+def _pack(header: str, entries: list[tuple[str | None, str]], limit: int) -> list[str]:
+    """Join entries under a header, splitting into several messages if needed.
+
+    entries are (section title or None, item text). A new section starts after a
+    blank line; items of the same section follow on consecutive lines. A
+    continuation message repeats the header with "(계속)" and the section title.
+    """
+    start = object()
+
+    def piece_for(section: str | None, text: str, new_section: bool) -> str:
+        if new_section:
+            return "\n\n" + (f"{section}\n" if section else "") + text
+        return "\n" + text
+
+    messages: list[str] = []
+    cur, cur_section, has_items = header, start, False
+    for section, text in entries:
+        piece = piece_for(section, text, section != cur_section)
+        if has_items and len(cur) + len(piece) > limit:
+            messages.append(cur)
+            cur, cur_section, has_items = header + " (계속)", start, False
+            piece = piece_for(section, text, True)
+        if len(cur) + len(piece) > limit:  # a single huge item: truncate it
+            piece = piece[: max(limit - len(cur) - 1, 0)] + "…"
+        cur += piece
+        cur_section, has_items = section, True
+    messages.append(cur)
+    return messages
+
+
+def build_messages(events: list[Event], now: float, run_url: str | None = None,
+                   limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+    """One combined Telegram message per run (split only if it gets too long)."""
+    if not events:
+        return []
+    by_kind: dict[str, list[Event]] = {k: [] for k in _KINDS}
+    for e in events:
+        by_kind[e.kind].append(e)
+    kinds = [k for k in _KINDS if by_kind[k]]
+
+    if len(kinds) == 1:
+        kind = kinds[0]
+        group = by_kind[kind]
+        title, time_label, _ = _KINDS[kind]
+        if kind == "down":
+            when = min((e.down_since or now) for e in group)
+        else:
+            when = now
+        header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
+        entries = [
+            (None, f"{i}) {_target_label(e.result.target)}\n   {_status_text(e.result)}{_duration_suffix(e, now)}")
+            for i, e in enumerate(group, 1)
         ]
-    elif ev.kind == "still_down":
-        lines = [
-            "⚠️ 헬스체크 비정상 지속!",
-            _target_label(t),
-            _status_line(r),
-            f"• 발생 시각: {fmt_time(ev.down_since or now)}",
-            f"• 지속 시간: {fmt_duration(now - (ev.down_since or now))}",
-        ]
-    else:
-        lines = [
-            "✅ 헬스체크 정상 복구!",
-            _target_label(t),
-            _status_line(r),
-            f"• 복구 시각: {fmt_time(now)}",
-        ]
-        if ev.down_since:
-            lines.append(f"• 장애 시간: {fmt_duration(now - ev.down_since)}")
-    return "\n".join(lines)
+        return _pack(header, entries, limit)
 
-
-def build_messages(events: list[Event], now: float, run_url: str | None = None) -> list[str]:
-    """One Telegram message per event, in the fixed format above."""
-    return [format_event(e, now)[:TELEGRAM_MAX_LEN] for e in events]
+    header = f"📋 헬스체크 결과 ({fmt_time(now)})"
+    entries = []
+    for kind in kinds:
+        group = by_kind[kind]
+        section = f"{_KINDS[kind][2]} ({len(group)}건)"
+        for e in group:
+            entries.append((section, f"• {_target_label(e.result.target)}\n  {_status_text(e.result)}{_duration_suffix(e, now)}"))
+    return _pack(header, entries, limit)
 
 
 def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:

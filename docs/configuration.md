@@ -85,48 +85,69 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 | 장애 | 성공 | ✅ 헬스체크 정상 복구! |
 | 정상 | 성공 | 없음 |
 
-대상마다 메시지를 따로 보냅니다.
+같은 실행에서 상태가 바뀐 대상들은 메시지 하나로 묶어서 보냅니다. → [알림 메시지 형식](#알림-메시지-형식)
 텔레그램 전송이 실패하면 상태를 저장하지 않고 워크플로를 실패 처리하므로, 다음 실행에서 같은 알림을 다시 시도합니다. (워크플로 실패 시 GitHub이 메일로도 알려줍니다.)
 
 대상의 `name`, `method`, `url` 중 하나를 바꾸면 새 대상으로 취급되어 상태가 초기화됩니다. 설정에서 지운 대상의 상태는 자동으로 정리됩니다.
 
 ## 알림 메시지 형식
 
+한 번의 실행에서 **상태가 바뀐 대상만 모아 텔레그램 메시지 하나로** 보냅니다. 상태가 그대로인 대상(계속 정상, 계속 장애)은 포함되지 않습니다.
 시각은 `ALERT_TIMEZONE`(기본 `Asia/Seoul`, 즉 KST) 기준 `YYYY-MM-DD HH:MM:SS`입니다.
 
-**장애 감지**
+**장애만 있을 때**
 
 ```
-💀 헬스체크 비정상 감지!
-• URL: https://api.example.com/health
-• http code : 503
+💀 헬스체크 비정상 감지! (2건)
 • 발생 시각: 2026-11-28 10:30:25
+
+1) URL: https://api.example.com/health
+   http code : 503
+2) URL: https://www.example.com
+   오류 : timeout after 15s
 ```
 
-**장애 지속** (`reminder_minutes`를 설정한 경우)
+**복구만 있을 때**
 
 ```
-⚠️ 헬스체크 비정상 지속!
+✅ 헬스체크 정상 복구! (1건)
+• 복구 시각: 2026-11-28 12:07:10
+
+1) URL: https://api.example.com/health
+   http code : 200 · 장애 시간: 2시간
+```
+
+**장애 지속 재알림만 있을 때** (`reminder_minutes`를 설정한 경우)
+
+```
+⚠️ 헬스체크 비정상 지속! (1건)
+• 확인 시각: 2026-11-28 13:07:10
+
+1) URL: https://api.example.com/health
+   http code : 503 · 지속 시간: 3시간
+```
+
+**여러 종류가 섞였을 때**
+
+```
+📋 헬스체크 결과 (2026-11-28 12:07:10)
+
+💀 비정상 (1건)
+• URL: https://api.example.com/orders
+  http code : 502
+
+✅ 복구 (1건)
 • URL: https://api.example.com/health
-• http code : 503
-• 발생 시각: 2026-11-28 10:30:25
-• 지속 시간: 3시간
+  http code : 200 · 장애 시간: 2시간
 ```
 
-**복구**
+섞인 경우 순서는 비정상 → 비정상 지속 → 복구입니다.
 
-```
-✅ 헬스체크 정상 복구!
-• URL: https://api.example.com/health
-• http code : 200
-• 복구 시각: 2026-11-28 12:30:25
-• 장애 시간: 2시간
-```
-
-- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `• http code` 대신 `• 오류 : timeout after 15s`처럼 원인을 표시합니다.
-- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `• http code : 200 (expected text not found in response body)`
-- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다.
-- `발생 시각`은 처음 실패가 감지된 실행 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
+- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `http code` 대신 `오류 : timeout after 15s`처럼 원인을 표시합니다.
+- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `http code : 200 (expected text not found in response body)`
+- `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다. `show_url: false`인 대상은 `대상: <name>`으로 표시됩니다.
+- 장애만 있을 때의 `발생 시각`은 가장 먼저 실패가 감지된 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
+- 텔레그램 메시지 길이 제한(4096자)을 넘으면 여러 메시지로 나눠 보냅니다. 이어지는 메시지는 제목 끝에 `(계속)`이 붙고, 섞인 경우엔 해당 구역 제목도 다시 표시됩니다.
 
 ## 결과 리포트 API
 
