@@ -221,7 +221,11 @@ class OutputTests(Base):
             printed = "".join(c.args[0] for c in out.write.call_args_list)
             self.assertEqual(code, 0)
             self.assertIn("장애 발생", printed)
-            self.assertNotIn("127.0.0.1", printed)
+            # On GitHub Actions the only lines allowed to carry the host are
+            # ::add-mask:: commands, which the runner consumes instead of displaying.
+            leaked = [line for line in printed.splitlines()
+                      if "127.0.0.1" in line and not line.startswith("::add-mask::")]
+            self.assertEqual(leaked, [])
             with open(state) as f:
                 self.assertEqual(len(json.load(f)["targets"]), 2)
 
