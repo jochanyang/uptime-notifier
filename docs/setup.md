@@ -47,6 +47,10 @@ jq -c . targets.json | gh secret set TARGETS_JSON   # 한 줄로 압축해서 �
 
 알림에 찍히는 시간은 기본 `Asia/Seoul`입니다. 바꾸려면 **Variables 탭**에 `ALERT_TIMEZONE`(예: `UTC`, `America/New_York`)을 추가합니다. 비밀이 아니므로 Secret이 아닌 Variable로 둡니다.
 
+### 선택: 정상 상태 요약 시각 변경
+
+수동 실행 때와 매일 09시·17시에 전체 대상 상태를 텔레그램으로 보냅니다. 시각을 바꾸려면 **Variables 탭**에 `SUMMARY_HOURS`(예: `9`, `8,18`, 끄려면 `off`)를 추가합니다. → [정상 상태 요약](configuration.md#정상-상태-요약)
+
 ## 3. Actions 권한·보안 설정 확인
 
 **Settings → Actions → General**에서:

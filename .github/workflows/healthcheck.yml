@@ -70,7 +70,11 @@ jobs:
           REPORT_HEADERS: ${{ secrets.REPORT_HEADERS }}
           REPORT_MODE: ${{ vars.REPORT_MODE || 'always' }}
           ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
-        run: python3 scripts/healthcheck.py --state "$STATE_FILE"
+          # Hours (in ALERT_TIMEZONE) for the daily "all targets" summary; "off" disables.
+          SUMMARY_HOURS: ${{ vars.SUMMARY_HOURS || '9,17' }}
+          # Manual runs always send the summary.
+          SUMMARY_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--summary' || '' }}
+        run: python3 scripts/healthcheck.py --state "$STATE_FILE" $SUMMARY_FLAG
 
       # The state file holds only hashed keys, counters and timestamps (no URLs).
       - name: Save state

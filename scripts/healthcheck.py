@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -688,6 +688,68 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
     return _pack(header, entries, limit)
 
 
+# --------------------------------------------------------------------------
+# Periodic / manual status summary
+# --------------------------------------------------------------------------
+
+DEFAULT_SUMMARY_HOURS = "9,17"
+SUMMARY_WINDOW_HOURS = 2  # a run up to this long after the slot still counts (schedule delays)
+
+
+def parse_summary_hours(raw: str | None) -> list[int]:
+    """'9,17' -> [9, 17]. Empty/None uses the default; 'off' or 'none' disables."""
+    raw = DEFAULT_SUMMARY_HOURS if raw is None or not raw.strip() else raw
+    if raw.strip().lower() in ("off", "none", "-"):
+        return []
+    hours: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit() or not 0 <= int(part) <= 23:
+            raise ConfigError(f"SUMMARY_HOURS has an invalid hour: {part!r} (use 0-23, e.g. 9,17)")
+        hours.append(int(part))
+    return sorted(set(hours))
+
+
+def due_summary_slot(state: dict[str, Any], now: float, hours: list[int]) -> str | None:
+    """Return the slot key (e.g. '2026-11-28 09') whose summary is due now, if any."""
+    local = datetime.fromtimestamp(now, _tz())
+    sent = set(state.get("summary_sent") or [])
+    for h in hours:
+        today = local.replace(hour=h, minute=0, second=0, microsecond=0)
+        for start in (today, today - timedelta(days=1)):
+            if start <= local < start + timedelta(hours=SUMMARY_WINDOW_HOURS):
+                key = start.strftime("%Y-%m-%d %H")
+                if key not in sent:
+                    return key
+    return None
+
+
+def mark_summary_sent(state: dict[str, Any], key: str) -> None:
+    sent = [k for k in (state.get("summary_sent") or []) if k != key]
+    state["summary_sent"] = (sent + [key])[-20:]
+
+
+def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+    total = len(results)
+    up = sum(1 for r in results if r.ok)
+    if up == total:
+        title = f"✅ 헬스체크 정상 ({up}/{total})"
+    else:
+        title = f"⚠️ 헬스체크 상태: 비정상 {total - up}건 ({up}/{total} 정상)"
+    header = f"{title}\n• 확인 시각: {fmt_time(now)}"
+    entries = []
+    for i, r in enumerate(results, 1):
+        if r.ok and not r.rate_limited:
+            status = f"http code : {r.status} · {r.elapsed_ms}ms"
+        else:
+            status = _status_text(r)
+        icon = "✅" if r.ok else "💀"
+        entries.append((None, f"{i}) {icon} {_target_label(r.target)}\n   {status}"))
+    return _pack(header, entries, limit)
+
+
 def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
     api = f"https://api.telegram.org/bot{token}/sendMessage"
     payload: dict[str, Any] = {
@@ -859,6 +921,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="send a test message to Telegram and exit")
     p.add_argument("--fail-on-down", action="store_true",
                    help="exit with code 3 if any target is down")
+    p.add_argument("--summary", action="store_true",
+                   help="also send a status summary of every target (used for manual runs)")
     p.add_argument("--workers", type=int, default=int(os.environ.get("CHECK_WORKERS", "8")))
     args = p.parse_args(argv)
 
@@ -928,6 +992,18 @@ def main(argv: list[str] | None = None) -> int:
     events = apply_results(state, results, now)
     messages = build_messages(events, now, run_url)
 
+    summary_slot = None
+    try:
+        summary_hours = parse_summary_hours(os.environ.get("SUMMARY_HOURS"))
+    except ConfigError as exc:
+        warn(str(exc))
+        summary_hours = []
+    if not args.summary:
+        summary_slot = due_summary_slot(state, now, summary_hours)
+    if args.summary or summary_slot:
+        messages += build_summary(results, now)
+        log("Status summary: " + ("manual run" if args.summary else f"scheduled ({summary_slot}h)"))
+
     report_url = os.environ.get("REPORT_URL", "").strip()
     if report_url:
         REDACT.add_url(report_url)
@@ -956,6 +1032,8 @@ def main(argv: list[str] | None = None) -> int:
         write_summary(results, [])
         return 2
 
+    if summary_slot:
+        mark_summary_sent(state, summary_slot)
     save_state(args.state, state)
     write_summary(results, events)
     down = sum(1 for r in results if not r.ok)
