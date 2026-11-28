@@ -9,9 +9,16 @@
   },
   "targets": [
     {
-      "name": "homepage",
+      "name": "web",
       "url": "https://www.example.com",
       "method": "HEAD"
+    },
+    {
+      "name": "redirect-www",
+      "url": "https://www.example.org",
+      "method": "HEAD",
+      "follow_redirects": false,
+      "expected_status": [301, 302, 307, 308]
     },
     {
       "name": "api-health",
@@ -24,20 +31,32 @@
       "max_response_ms": 3000
     },
     {
-      "name": "login-api",
-      "url": "https://api.example.com/v1/ping",
+      "name": "search-api",
+      "url": "https://api.example.com/v1/search",
       "method": "POST",
       "headers": { "X-Api-Key": "REPLACE_ME" },
-      "json": { "source": "uptime-notifier" },
-      "expected_status": ["200-204"]
+      "json": {
+        "keyword": "test",
+        "startDate": "2020-01-01",
+        "endDate": "2099-12-31",
+        "page": 1,
+        "size": 1
+      },
+      "expected_status": [200]
+    },
+    {
+      "name": "portal",
+      "url": "https://portal.example.net",
+      "method": "GET",
+      "headers": { "User-Agent": "Mozilla/5.0 (compatible; uptime-check)" },
+      "treat_429_as": "down"
     },
     {
       "name": "legacy-form",
       "url": "https://legacy.example.com/check",
       "method": "POST",
       "form": { "mode": "ping" },
-      "follow_redirects": false,
-      "expected_status": [200, 302]
+      "show_url": false
     },
     {
       "name": "staging",
