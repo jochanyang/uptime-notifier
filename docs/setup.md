@@ -7,6 +7,7 @@
 3. [선택 설정 (Variables)](#3-선택-설정-variables)
 4. [Actions 권한·보안 설정 확인](#4-actions-권한보안-설정-확인)
 5. [첫 실행](#5-첫-실행)
+6. [cron-job.org에 매시간 실행 등록](#6-cron-joborg에-매시간-실행-등록)
 
 ## 1. 체크 대상 JSON 작성
 
@@ -111,11 +112,9 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 
 1. **Actions** 탭 → 왼쪽 **Health Check** → **Run workflow**
 2. `send_test_message` 체크 → **Run workflow** → 텔레그램에 "테스트 메시지입니다"가 오면 토큰·채팅 ID 설정 완료
-3. 체크 해제하고 한 번 더 실행 → 텔레그램에 `✅ 헬스체크 정상 (N/N)` 요약이 오고, 실행 결과의 **Summary**에서 대상별 ✅/❌를 확인할 수 있습니다.
+3. `send_test_message`는 해제하고 `send_summary`를 체크해 한 번 더 실행 → 텔레그램에 `✅ 헬스체크 정상 (N/N)` 요약이 오고, 실행 결과의 **Summary**에서 대상별 ✅/❌를 확인할 수 있습니다.
 
-수동 실행은 항상 전체 상태 요약을 보냅니다. 이미 장애인 대상이 있으면 💀 장애 알림이 함께 옵니다.
-
-이후엔 매시간 7분에 자동 실행되며, 상태가 바뀔 때만 알림이 오고 매일 09시·17시에 요약이 옵니다. GitHub 스케줄은 지연될 수 있습니다. → [운영 가이드](operations.md#스케줄cron의-한계)
+아무것도 체크하지 않고 실행하면 평소 매시간 실행과 똑같이 동작합니다. 이상이 없고 09시·17시대가 아니면 텔레그램은 오지 않습니다. 이미 장애인 대상이 있으면 💀 장애 알림이 옵니다.
 
 ### 처음 실행이 실패하면
 
@@ -125,3 +124,12 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 | `config error: TARGETS_JSON is empty` | `TARGETS_JSON` 시크릿이 없거나 이름 오타 |
 | `config error: ... not valid JSON` | `jq . targets.json`으로 문법 확인 후 다시 등록 |
 | 특정 대상만 계속 `DOWN` | 서버가 해외 IP를 막는 경우가 많습니다. [문제 해결](operations.md#문제-해결) 참고 |
+
+## 6. cron-job.org에 매시간 실행 등록
+
+GitHub 스케줄은 자주 늦어지거나 건너뛰기 때문에, 워크플로는 외부 cron이 실행하도록 되어 있습니다(GitHub `schedule`은 꺼져 있음). [cron-job.org 가이드](cron-job-org.md)를 따라 등록하세요.
+
+- 이 저장소에만 **Actions: Read and write** 권한을 준 Fine-grained 토큰 발급
+- cron-job.org에서 매시 정각, `POST .../actions/workflows/healthcheck.yml/dispatches`, body `{"ref":"main"}`
+
+등록 후엔 매시간 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시경에 "이상 없음" 요약이 옵니다.

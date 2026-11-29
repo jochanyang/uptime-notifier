@@ -1,24 +1,29 @@
 name: Health Check
 
+# Runs are triggered hourly from outside (cron-job.org -> GitHub API
+# workflow_dispatch), because GitHub's own `schedule` is often delayed or
+# skipped. See docs/cron-job-org.md.
 on:
-  schedule:
-    # Every hour at minute 7 (UTC). Offset from :00 because the top of the
-    # hour is when GitHub's scheduler is busiest and most likely to delay runs.
-    - cron: "7 * * * *"
-    # Weekly keepalive: prevents GitHub from auto-disabling this scheduled
-    # workflow after 60 days without repository activity. Keep in sync with
-    # the `if:` of the keepalive job below.
-    - cron: "41 0 * * 1"
+  # Optional backup: uncomment to also let GitHub run it hourly. Alerts are
+  # de-duplicated by the state file, so a double run doesn't double-alert.
+  # With a schedule, GitHub may auto-disable the workflow after 60 days
+  # without repository activity (docs/operations.md).
+  # schedule:
+  #   - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send_test_message:
         description: "Only send a Telegram test message (no health check)"
         type: boolean
         default: false
+      send_summary:
+        description: "Also send the \"all targets\" status summary now"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  actions: write # delete old state caches + keepalive (re-enable this workflow)
+  actions: write # delete old state caches
 
 # Never run two checks at once: they share the state cache.
 concurrency:
@@ -31,8 +36,6 @@ env:
 
 jobs:
   check:
-    # The weekly keepalive schedule only re-enables the workflow; it doesn't add an extra check.
-    if: ${{ github.event.schedule != '41 0 * * 1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -72,8 +75,9 @@ jobs:
           ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
           # Hours (in ALERT_TIMEZONE) for the daily "all targets" summary; "off" disables.
           SUMMARY_HOURS: ${{ vars.SUMMARY_HOURS || '9,17' }}
-          # Manual runs always send the summary.
-          SUMMARY_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--summary' || '' }}
+          # The summary goes out only at SUMMARY_HOURS (once per slot), whoever
+          # triggered the run, unless the send_summary input forces it.
+          SUMMARY_FLAG: ${{ inputs.send_summary && '--summary' || '' }}
         run: python3 scripts/healthcheck.py --state "$STATE_FILE" $SUMMARY_FLAG
 
       # The state file holds only hashed keys, counters and timestamps (no URLs).
@@ -97,14 +101,3 @@ jobs:
           gh cache list --key "$STATE_KEY_PREFIX" --limit 100 --json id,key \
             --jq ".[] | select(.key != \"$CURRENT_KEY\") | .id" \
             | xargs -r -n1 gh cache delete
-
-  keepalive:
-    if: ${{ github.event_name == 'schedule' && github.event.schedule == '41 0 * * 1' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Re-enable this workflow (resets the 60-day inactivity timer)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh workflow enable healthcheck.yml

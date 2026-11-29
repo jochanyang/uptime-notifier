@@ -922,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fail-on-down", action="store_true",
                    help="exit with code 3 if any target is down")
     p.add_argument("--summary", action="store_true",
-                   help="also send a status summary of every target (used for manual runs)")
+                   help="always send a status summary of every target (send_summary input)")
     p.add_argument("--workers", type=int, default=int(os.environ.get("CHECK_WORKERS", "8")))
     args = p.parse_args(argv)
 
@@ -998,11 +998,12 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         warn(str(exc))
         summary_hours = []
-    if not args.summary:
-        summary_slot = due_summary_slot(state, now, summary_hours)
+    # A forced summary (--summary) also counts for the current slot, so the
+    # next hourly run doesn't send the same "all OK" message again.
+    summary_slot = due_summary_slot(state, now, summary_hours)
     if args.summary or summary_slot:
         messages += build_summary(results, now)
-        log("Status summary: " + ("manual run" if args.summary else f"scheduled ({summary_slot}h)"))
+        log("Status summary: " + ("forced (--summary)" if args.summary else f"scheduled ({summary_slot}h)"))
 
     report_url = os.environ.get("REPORT_URL", "").strip()
     if report_url:

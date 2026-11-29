@@ -284,6 +284,18 @@ class SummaryTests(Base):
             self.assertIn("헬스체크 정상 (1/1)", msgs[0])
             self.assertEqual(len(self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])), 1)
 
+    def test_main_forced_summary_counts_for_slot(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"SUMMARY_HOURS": "9,17", "ALERT_TIMEZONE": "Asia/Seoul"}
+            self.assertEqual(len(self._run_main(d, env, ["--summary"])), 1)
+            self.assertEqual(self._run_main(d, env), [])  # 9h slot already covered
+
+    def test_main_dispatch_without_summary_is_quiet(self):
+        # Hourly runs triggered externally (cron-job.org) send nothing when all is OK.
+        with tempfile.TemporaryDirectory() as d:
+            for _ in range(3):
+                self.assertEqual(self._run_main(d, {"SUMMARY_HOURS": "13"}), [])
+
     def test_main_no_summary_outside_slots(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self._run_main(d, {"SUMMARY_HOURS": "13"}), [])
