@@ -248,6 +248,18 @@ class SummaryTests(Base):
             # Window crossing midnight: 23h slot seen at 00:30 next day
             self.assertEqual(hc.due_summary_slot(fresh, self.T9 + 15 * 3600 + 1380, [23]), "2026-11-28 23")
 
+    def test_summary_once_with_10_minute_runs(self):
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            state: dict = {}
+            sent = []
+            start = self.T9 - 7 * 60 - 1800  # 08:30 KST
+            for i in range(24):  # 08:30 .. 12:20, every 10 minutes
+                slot = hc.due_summary_slot(state, start + i * 600, [9, 17])
+                if slot:
+                    hc.mark_summary_sent(state, slot)
+                    sent.append(slot)
+            self.assertEqual(sent, ["2026-11-28 09"])
+
     def test_summary_message(self):
         a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
@@ -283,6 +295,18 @@ class SummaryTests(Base):
             self.assertEqual(len(msgs), 1)
             self.assertIn("헬스체크 정상 (1/1)", msgs[0])
             self.assertEqual(len(self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])), 1)
+
+    def test_main_forced_summary_counts_for_slot(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"SUMMARY_HOURS": "9,17", "ALERT_TIMEZONE": "Asia/Seoul"}
+            self.assertEqual(len(self._run_main(d, env, ["--summary"])), 1)
+            self.assertEqual(self._run_main(d, env), [])  # 9h slot already covered
+
+    def test_main_dispatch_without_summary_is_quiet(self):
+        # Hourly runs triggered externally (cron-job.org) send nothing when all is OK.
+        with tempfile.TemporaryDirectory() as d:
+            for _ in range(3):
+                self.assertEqual(self._run_main(d, {"SUMMARY_HOURS": "13"}), [])
 
     def test_main_no_summary_outside_slots(self):
         with tempfile.TemporaryDirectory() as d:

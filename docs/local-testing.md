@@ -71,7 +71,7 @@ TARGETS_JSON="$(cat targets.json)" python3 scripts/healthcheck.py --dry-run
 | `--dry-run` | 텔레그램으로 보내지 않고 메시지를 출력 |
 | `--test-message` | 테스트 메시지만 보내고 종료 |
 | `--fail-on-down` | 장애 대상이 있으면 종료 코드 3 |
-| `--summary` | 전체 대상 상태 요약도 보냄 (Actions 수동 실행 때 자동으로 붙음) |
+| `--summary` | 시각과 관계없이 전체 대상 상태 요약도 보냄 (워크플로의 `send_summary` 입력) |
 | `--workers N` | 병렬 체크 수 (기본 8) |
 
 종료 코드: `0` 정상, `1` 설정 오류, `2` 텔레그램 전송 실패, `3` 장애 있음(`--fail-on-down`일 때만).
