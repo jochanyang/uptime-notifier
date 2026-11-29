@@ -1,15 +1,9 @@
 name: Health Check
 
-# Runs are triggered hourly from outside (cron-job.org -> GitHub API
-# workflow_dispatch), because GitHub's own `schedule` is often delayed or
-# skipped. See docs/cron-job-org.md.
+# Triggered every 10 minutes from outside (cron-job.org -> GitHub API
+# workflow_dispatch). No `schedule` here: GitHub's scheduler is often
+# delayed or skipped. See docs/cron-job-org.md.
 on:
-  # Optional backup: uncomment to also let GitHub run it hourly. Alerts are
-  # de-duplicated by the state file, so a double run doesn't double-alert.
-  # With a schedule, GitHub may auto-disable the workflow after 60 days
-  # without repository activity (docs/operations.md).
-  # schedule:
-  #   - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send_test_message:

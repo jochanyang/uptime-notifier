@@ -1,50 +1,18 @@
 # 운영 및 보안 가이드
 
-## 실행 주기: GitHub 스케줄 대신 cron-job.org
+## 실행 주기: cron-job.org (10분마다)
 
-GitHub Actions 스케줄(`schedule`)은 정밀한 모니터링 도구가 아닙니다.
+GitHub Actions 스케줄(`schedule`)은 실행이 수십 분씩 밀리거나 건너뛰고, 공개 저장소에서 60일간 활동이 없으면 자동으로 꺼집니다. 그래서 워크플로에는 `schedule`(cron)이 없고, **[cron-job.org](cron-job-org.md)가 10분마다 GitHub API로 워크플로를 실행**합니다.
 
-- **실행이 지연되거나 건너뛰어집니다.** GitHub 부하가 높을 때(특히 매시 정각) 수 분~수십 분 늦어지거나 아예 실행되지 않습니다.
-- 공개 저장소에서 **60일 동안 활동이 없으면 스케줄 워크플로가 자동으로 비활성화**됩니다.
-- cron 시간은 UTC 기준이고, 기본 브랜치의 워크플로 파일로만 동작합니다.
-
-그래서 이 저장소는 **[cron-job.org](cron-job-org.md)가 매시간 GitHub API로 워크플로를 실행**합니다. `schedule`은 워크플로에 주석으로만 남아 있습니다.
-
-- 외부 호출(`workflow_dispatch`)은 보통 수 초 안에 시작되고, 60일 자동 중지 대상이 아닙니다.
-- 주기를 바꾸려면 cron-job.org 작업의 Execution schedule만 바꾸면 됩니다. 단 `reminder_minutes`는 주기의 배수로 맞추세요.
-- 1시간 주기에선 **장애 감지까지 최대 1시간**이 걸립니다. 1분 단위 감지가 필요하면 UptimeRobot, Better Stack 같은 전용 서비스를 함께 쓰세요.
+- 외부 호출(`workflow_dispatch`)은 보통 수 초 안에 시작되고, 60일 자동 중지 대상도 아닙니다.
+- 주기를 바꾸려면 cron-job.org 작업의 Execution schedule만 바꾸면 됩니다. `reminder_minutes`는 주기의 배수로 맞추세요.
+- 10분 주기에선 **장애 감지까지 최대 약 10분**이 걸립니다.
 - cron-job.org에 저장한 GitHub 토큰은 만료일이 있습니다. 만료 전에 새로 발급해 cron-job.org의 `Authorization` 헤더를 바꿔 주세요.
-
-### GitHub 스케줄을 백업으로 켜는 경우
-
-`.github/workflows/healthcheck.yml`의 `schedule` 주석을 풀면 GitHub도 매시간 실행합니다. 중복 실행돼도 알림·요약은 중복되지 않습니다. 이 경우엔 아래 60일 자동 중지를 유의하세요.
-
-## 60일 비활성 자동 중지
-
-GitHub 스케줄을 켠 경우에만 해당합니다. 공개 저장소에서 **60일 동안 저장소 활동(커밋 등)이 없으면** GitHub이 스케줄 워크플로를 비활성화하고, 그러면 cron-job.org의 호출도 `422`로 실패합니다.
-
-- **Actions** 탭 상단에 "This workflow is disabled" 배너가 보이면 **Enable workflow**로 되살립니다.
-- cron-job.org의 실패 알림 메일을 켜 두면 바로 알 수 있습니다.
 
 ## 비용 (Actions 사용 시간)
 
-| 저장소 | GitHub 호스팅 표준 러너 비용 |
-|---|---|
-| **공개(public)** | **무료, 사용 시간 제한 없음** |
-| 비공개(private) | 플랜별 무료 시간 후 과금 (Free 플랜 월 2,000분) |
-
-이 프로젝트는 공개 저장소라 비용이 들지 않습니다.
-
-나중에 저장소를 비공개로 바꾼다면 계산해 보세요. **작업(job)마다 1분 단위로 올림**되어 과금되므로, 한 번 실행이 20초여도 1분으로 계산됩니다.
-
-| 주기 | 월 실행 횟수 | 월 사용량 (실행당 1분) |
-|---|---|---|
-| **1시간 (현재)** | 약 720회 | 약 720분 → 무료 범위 |
-| 30분 | 약 1,440회 | 약 1,440분 → 무료 범위 |
-| 15분 | 약 2,880회 | 약 2,880분 → 초과 |
-| 5분 | 약 8,640회 | 약 8,640분 → 초과 |
-
-주의: 무료 시간과 요금은 바뀔 수 있으니 [GitHub Actions 요금 문서](https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions)에서 최신 내용을 확인하세요.
+**공개 저장소에서는 무료**입니다. cron-job.org가 1분마다 호출해도 표준 러너 사용은 무료이고 제한도 없습니다.
+비공개로 바꾸면 GitHub Free 플랜 기준 월 약 2,000분(Pro 약 3,000분)까지만 무료이고, 10분 주기(월 약 4,320분)는 초과합니다. 계산과 요금은 [cron-job.org 가이드의 요금](cron-job-org.md#4-요금)을 보세요.
 
 실행 시간을 줄이려면 대상 수가 많아도 병렬로 체크되니 문제없고, `timeout`과 `retries`를 너무 크게 잡지 않는 것이 중요합니다(장애 시 `timeout × (retries+1) + retry_delay × retries`만큼 걸림).
 
@@ -86,7 +54,7 @@ cron-job.org나 GitHub 토큰이 멈추거나, 워크플로가 비활성화되�
 
 이를 위해 [healthchecks.io](https://healthchecks.io)(무료 플랜 있음) 같은 dead man's switch 서비스를 연결할 수 있습니다.
 
-1. healthchecks.io에서 체크를 만들고 Period를 `1시간`, Grace를 `30분` 정도로 설정
+1. healthchecks.io에서 체크를 만들고 Period를 `10분`, Grace를 `10분` 정도로 설정
 2. 알림 채널로 텔레그램을 연결
 3. 발급된 핑 URL을 `HEARTBEAT_URL` 시크릿에 등록
 
@@ -109,9 +77,10 @@ cron-job.org나 GitHub 토큰이 멈추거나, 워크플로가 비활성화되�
 | 로그에 `]`, `{` 같은 문자까지 `***`로 보임 | `TARGETS_JSON`을 여러 줄로 등록하면 GitHub이 줄마다 마스킹함. `jq -c`로 한 줄로 압축해 다시 등록 |
 | `HEAD` 요청만 실패(405) | 서버가 HEAD를 지원하지 않음 → `GET` 사용 |
 | 응답 시간이 예상보다 김 | GitHub 러너는 주로 미국에 있어서 한국 서버까지 왕복 지연이 큼. `max_response_ms`는 여유 있게 |
-| 알림이 전혀 안 옴 | 이상이 없으면 09·17시 요약 외엔 안 오는 게 정상. Actions 탭에서 매시간 실행이 생기는지, cron-job.org 실행 기록의 응답 코드(204/200)를 확인. `send_test_message`로 테스트 |
-| 매시간 "이상 없음"이 옴 | 예전 방식 워크플로가 남아 있거나 cron-job.org body에 `send_summary`를 넣은 경우. body는 `{"ref":"main"}`만 |
+| 알림이 전혀 안 옴 | 이상이 없으면 09·17시 요약 외엔 안 오는 게 정상. Actions 탭에서 10분마다 실행이 생기는지, cron-job.org 실행 기록의 응답 코드(204/200)를 확인. `send_test_message`로 테스트 |
+| 09·17시 외에도 "이상 없음"이 계속 옴 | 예전 방식 워크플로가 남아 있거나 cron-job.org body에 `send_summary`를 넣은 경우. body는 `{"ref":"main"}`만 |
 | cron-job.org 응답 401/403/404/422 | 토큰 만료·권한·주소 오타·워크플로 비활성화 → [응답 코드 표](cron-job-org.md#2-토큰이-동작하는지-먼저-확인-선택) |
+| `This workflow is disabled` / cron-job.org 응답 `422` | Actions 탭에서 워크플로가 꺼졌는지 확인하고 **Enable workflow** |
 | `report API failed: HTTP 401/403` 경고 | `REPORT_HEADERS`의 인증 값 확인. JSON 객체 형식인지 확인 |
 | 같은 장애 알림이 반복됨 | 텔레그램 전송 실패로 상태가 저장되지 않았거나, 캐시가 삭제됨. 실행 로그 확인 |
 

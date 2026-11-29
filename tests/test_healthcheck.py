@@ -248,6 +248,18 @@ class SummaryTests(Base):
             # Window crossing midnight: 23h slot seen at 00:30 next day
             self.assertEqual(hc.due_summary_slot(fresh, self.T9 + 15 * 3600 + 1380, [23]), "2026-11-28 23")
 
+    def test_summary_once_with_10_minute_runs(self):
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            state: dict = {}
+            sent = []
+            start = self.T9 - 7 * 60 - 1800  # 08:30 KST
+            for i in range(24):  # 08:30 .. 12:20, every 10 minutes
+                slot = hc.due_summary_slot(state, start + i * 600, [9, 17])
+                if slot:
+                    hc.mark_summary_sent(state, slot)
+                    sent.append(slot)
+            self.assertEqual(sent, ["2026-11-28 09"])
+
     def test_summary_message(self):
         a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):

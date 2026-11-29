@@ -1,9 +1,9 @@
-# cron-job.org로 매시간 실행하기
+# cron-job.org로 10분마다 실행하기
 
-GitHub Actions의 `schedule`은 실행이 수십 분씩 밀리거나 아예 건너뛰는 일이 잦습니다. 그래서 이 저장소는 GitHub 스케줄 대신 **[cron-job.org](https://cron-job.org)가 매시간 GitHub API를 호출해 워크플로를 실행**(`workflow_dispatch`)하는 방식을 씁니다.
+GitHub Actions의 `schedule`은 실행이 수십 분씩 밀리거나 아예 건너뛰는 일이 잦습니다. 그래서 이 저장소는 GitHub 스케줄 대신 **[cron-job.org](https://cron-job.org)가 10분마다 GitHub API를 호출해 워크플로를 실행**(`workflow_dispatch`)하는 방식을 씁니다. 워크플로 파일에는 GitHub `schedule`(cron)이 없습니다.
 
 ```
-cron-job.org (매시 정각)
+cron-job.org (10분마다: 00, 10, 20, 30, 40, 50분)
    └─ POST https://api.github.com/repos/OWNER/REPO/actions/workflows/healthcheck.yml/dispatches
         └─ GitHub Actions: Health Check 실행
              ├─ 이상 있음 → 텔레그램 장애/복구 알림
@@ -14,7 +14,7 @@ cron-job.org (매시 정각)
 
 ## 알림 규칙
 
-어떤 방식으로 실행되든(cron-job.org, Actions 화면의 Run workflow, GitHub 스케줄) 규칙은 같습니다.
+어떤 방식으로 실행되든(cron-job.org, Actions 화면의 Run workflow) 규칙은 같습니다. 10분마다 돌아도 이상이 없으면 평소엔 아무것도 오지 않습니다.
 
 | 상황 | 텔레그램 |
 |---|---|
@@ -71,10 +71,10 @@ curl -i -X POST \
 1. [cron-job.org](https://cron-job.org)에 가입·로그인 → 계정 설정에서 **2단계 인증(2FA)을 켜 두세요** (토큰이 여기에 저장됩니다)
 2. **Dashboard → Cronjobs → Create cronjob**
 3. **Common** 탭
-   - **Title**: `uptime-notifier hourly`
+   - **Title**: `uptime-notifier every 10 min`
    - **URL**: `https://api.github.com/repos/OWNER/REPO/actions/workflows/healthcheck.yml/dispatches`
-   - **Execution schedule**: **Every hour**, 분은 `0`
-     (사용자 지정이면 crontab `0 * * * *`)
+   - **Execution schedule**: **Every 10 minutes**
+     (사용자 지정이면 crontab `*/10 * * * *`)
    - **Notifications**: "execution fails"와 "disabled because of too many failures"를 켜 두면 토큰 만료 등으로 호출이 실패할 때 메일로 알 수 있습니다
 4. **Advanced** 탭
    - **Time zone**: `Asia/Seoul`
@@ -98,7 +98,7 @@ curl -i -X POST \
 
 ### 요약·테스트를 cron-job.org에서 보내고 싶다면
 
-body에 `inputs`를 넣으면 됩니다. 보통은 필요 없습니다 (09·17시 요약은 매시간 작업이 알아서 보냅니다).
+body에 `inputs`를 넣으면 됩니다. 보통은 필요 없습니다 (09·17시 요약은 10분 주기 작업이 알아서 보냅니다).
 
 ```json
 {"ref":"main","inputs":{"send_summary":"true"}}
@@ -112,26 +112,51 @@ body에 `inputs`를 넣으면 됩니다. 보통은 필요 없습니다 (09·17�
 
 - cron-job.org의 시간대(`Asia/Seoul`)는 **언제 호출할지**만 정합니다.
 - "이상 없음" 요약 시각은 GitHub 변수 `ALERT_TIMEZONE`(기본 `Asia/Seoul`)과 `SUMMARY_HOURS`(기본 `9,17`)로 정해집니다.
-- 매시 정각에 부르면 09:00, 17:00 회차에 요약이 갑니다. 그 회차가 실패해도 2시간 안의 다음 회차가 대신 보냅니다.
+- 10분마다 부르면 09:00, 17:00 회차에 요약이 갑니다. 09:10, 09:20 … 회차는 이미 보낸 것으로 보고 건너뜁니다. 09:00 회차가 실패해도 2시간 안의 다음 회차가 대신 보냅니다.
 
-## 4. GitHub 스케줄은?
+### 10분 주기에서 대상 설정 팁
 
-워크플로의 `schedule`은 기본으로 **꺼져 있습니다**(주석 처리). cron-job.org만 쓰면:
+- `alert_after`: 연속 실패 횟수라서 `2`면 약 10~20분 연속 장애 후 알림. 배포 중 잠깐 내려가는 걸 거르려면 `2`를 권장합니다.
+- `reminder_minutes`: 10의 배수로 (예: `60`이면 장애가 계속될 때 1시간마다 재알림).
+- 한 번 실행이 10분을 넘지 않도록 `timeout`·`retries`를 적당히 두세요. 앞 실행이 안 끝났으면 다음 실행은 기다렸다가 돌고, 그동안 쌓인 대기 실행은 최신 하나만 남습니다.
 
-- 중복 실행이 없고,
-- 60일 비활성 자동 중지(스케줄 워크플로에만 적용)를 신경 쓸 필요가 없습니다.
+## 4. 요금
 
-cron-job.org가 멈출 때를 대비해 GitHub 스케줄을 **백업으로 같이** 돌리고 싶다면 `.github/workflows/healthcheck.yml` 상단의 주석을 풉니다.
+**cron-job.org는 무료**이고, 비용이 생길 수 있는 건 GitHub Actions 실행 시간뿐입니다. 저장소가 공개인지 비공개인지에 따라 완전히 다릅니다.
 
-```yaml
-on:
-  schedule:
-    - cron: "7 * * * *"
-  workflow_dispatch:
-    ...
-```
+| 저장소 | GitHub 호스팅 표준 러너(`ubuntu-latest`) |
+|---|---|
+| **공개(public)** (현재) | **무료, 사용량 제한 없음.** cron-job.org가 1분마다 호출해도 무료입니다 |
+| 비공개(private) | 플랜에 포함된 월 무료 사용량까지 무료, 넘으면 과금 또는 실행 차단 |
 
-둘 다 돌아도 알림은 상태 파일로 중복이 걸러지고, 요약도 슬롯당 한 번만 갑니다(`concurrency`로 동시에 실행되지도 않습니다). 다만 이 경우엔 [60일 비활성 자동 중지](operations.md#60일-비활성-자동-중지)를 유의하세요.
+비공개 저장소의 월 무료 사용량 (Linux 2코어 러너 기준 환산):
+
+| 플랜 | 월 포함 사용량 | Linux 러너로 환산 |
+|---|---|---|
+| GitHub Free | $12 | 약 **2,000분** |
+| GitHub Pro / Team | $18 | 약 **3,000분** |
+
+비공개일 때 알아둘 점:
+
+- **작업(job)마다 1분 단위로 올림**합니다. 한 번 실행이 20초여도 1분으로 계산됩니다.
+- 초과분은 Linux 2코어 기준 **분당 $0.006**입니다.
+- 결제 수단이 등록되어 있지 않으면 무료 사용량을 다 쓴 순간부터 **실행이 막힙니다.** 모니터링이 월 중간에 조용히 멈출 수 있다는 뜻입니다.
+
+주기별 월 사용량 (30일, 실행당 1분):
+
+| 호출 주기 | 월 실행 횟수 | 월 사용량 | 공개 저장소 | 비공개 Free (2,000분) |
+|---|---|---|---|---|
+| 1분 | 43,200회 | 43,200분 | 무료 | 초과 (약 $247) |
+| 5분 | 8,640회 | 8,640분 | 무료 | 초과 (약 $40) |
+| **10분 (현재)** | **4,320회** | **4,320분** | **무료** | **초과 (2,320분, 약 $14)** |
+| 30분 | 1,440회 | 1,440분 | 무료 | 범위 안 |
+| 1시간 | 720회 | 720분 | 무료 | 범위 안 |
+
+그러니 **공개 저장소로 쓰는 동안은 10분이든 1분이든 비용 걱정이 없습니다.** 비공개로 바꾼다면 Free 플랜은 30분 주기 이상(Pro는 약 15분 이상)으로 늘리거나, 초과 요금을 감안하세요.
+
+GitHub API 호출 한도도 문제없습니다. 토큰 하나당 시간당 5,000회까지인데, 10분 주기는 시간당 6회, 1분 주기도 60회입니다.
+
+요금과 무료 사용량은 바뀔 수 있으니 [GitHub Actions 요금 문서](https://docs.github.com/en/billing/concepts/product-billing/github-actions)와 [러너 요금표](https://docs.github.com/en/billing/reference/actions-runner-pricing)에서 최신 내용을 확인하세요. (2026년 11월 기준으로 확인한 수치입니다)
 
 ## 5. 모니터가 멈췄는지 알기
 

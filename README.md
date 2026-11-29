@@ -9,11 +9,11 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **HEAD / GET / POST** (PUT, PATCH, DELETE, OPTIONS도 지원), 쿼리 파라미터·헤더·JSON/폼/원문 바디
 - **성공 조건**: 기대 상태 코드(`200`, `2xx`, `200-299`), 응답 본문 포함 문자열, 최대 응답 시간
 - **재시도**와 타임아웃: 일시적인 네트워크 오류로 알림이 오지 않게
-- **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (매시간 같은 알림이 쌓이지 않음)
+- **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (실행마다 같은 알림이 쌓이지 않음)
   - N회 연속 실패 시에만 알림(`alert_after`), 장애 지속 시 주기적 재알림(`reminder_minutes`)
   - 복구 알림에 장애 지속 시간 표시
 - **비공개 유지**: URL·호스트·헤더 값을 로그에서 마스킹, 상태 파일엔 해시만 저장
-- **외부 cron으로 정확한 매시간 실행**: [cron-job.org](https://cron-job.org)가 GitHub API(`workflow_dispatch`)를 호출 (GitHub 스케줄 지연 회피)
+- **외부 cron으로 정확한 10분 주기 실행**: [cron-job.org](https://cron-job.org)가 GitHub API(`workflow_dispatch`)를 호출 (GitHub 스케줄 지연 회피)
 - **텔레그램 테스트 메시지** (`send_test_message`)
 - **정상 상태 요약**: 매일 09시·17시(설정 가능)에 하루 한 번씩 "이상 없음" 요약 전송. 실행 방식(cron-job.org, 수동)과 관계없이 같은 규칙
 - **결과 기록 API**: 매 실행마다 모든 대상의 성공/실패 기록을 지정한 API로 JSON POST (`REPORT_URL`)
@@ -38,8 +38,8 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `HEARTBEAT_URL` | | 하트비트 핑 URL (예: healthchecks.io) |
 
 4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 요약을 바로 받아 보려면 `send_summary`를 체크합니다.
-5. [cron-job.org에 매시간 실행 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
-6. 이후엔 매시간 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
+5. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
+6. 이후엔 10분마다 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
 
 선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `REPORT_MODE`(기본 `always`).
 
@@ -47,14 +47,14 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 
 - [설치 가이드](docs/setup.md): 대상 작성, 시크릿 등록, 첫 실행
 - [설정 레퍼런스](docs/configuration.md): `TARGETS_JSON` 형식과 필드, 예시
-- [cron-job.org로 매시간 실행](docs/cron-job-org.md): 토큰 발급, 작업 등록, 알림 규칙
+- [cron-job.org로 10분마다 실행](docs/cron-job-org.md): 토큰 발급, 작업 등록, 알림 규칙, 요금
 - [로컬 테스트](docs/local-testing.md): 내 PC에서 실행하고 단위 테스트 돌리기
-- [운영 및 보안 가이드](docs/operations.md): cron 한계, 비용, 공개 저장소 보안 체크리스트, 문제 해결
+- [운영 및 보안 가이드](docs/operations.md): 실행 주기, 비용, 공개 저장소 보안 체크리스트, 문제 해결
 
 ## 구조
 
 ```
-.github/workflows/healthcheck.yml   # 헬스체크 (cron-job.org가 매시간 workflow_dispatch로 실행)
+.github/workflows/healthcheck.yml   # 헬스체크 (cron-job.org가 10분마다 workflow_dispatch로 실행)
 .github/workflows/test.yml          # 단위 테스트 (시크릿 사용 안 함)
 scripts/healthcheck.py              # 체크/알림 로직
 tests/test_healthcheck.py           # 단위 테스트
