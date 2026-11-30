@@ -98,6 +98,8 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 |---|---|---|
 | `ALERT_TIMEZONE` | `Asia/Seoul` | 알림에 찍히는 시각과 요약 시각의 기준 시간대 |
 | `SUMMARY_HOURS` | `9,17` | 매일 전체 상태 요약을 보낼 시각. 예: `9`, `8,12,18`. 끄려면 `off` → [정상 상태 요약](configuration.md#정상-상태-요약) |
+| `QUIET_HOURS` | `22-8` | 평일(월~금) 무음 시간대. 이 시간엔 소리 없이 전송. 끄려면 `off` → [무음 시간대](configuration.md#무음-시간대-야간주말-아침) |
+| `QUIET_HOURS_WEEKEND` | `22-10` | 토·일 무음 시간대 (아침 10시까지 무음) |
 | `REPORT_MODE` | `always` | 리포트 API로 보낼 때: `always`, `on_failure`, `on_change` |
 
 ## 4. Actions 권한·보안 설정 확인

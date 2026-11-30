@@ -750,7 +750,60 @@ def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_L
     return _pack(header, entries, limit)
 
 
-def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None) -> None:
+# --------------------------------------------------------------------------
+# Quiet hours (messages arrive without sound)
+# --------------------------------------------------------------------------
+
+DEFAULT_QUIET_HOURS = "22-8"          # Mon-Fri
+DEFAULT_QUIET_HOURS_WEEKEND = "22-10"  # Sat-Sun
+
+
+def parse_quiet_hours(raw: str | None, default: str, name: str) -> tuple[int, int] | None:
+    """'22-8' -> (22, 8). Empty/None uses the default; 'off' or 'none' disables."""
+    raw = default if raw is None or not raw.strip() else raw
+    raw = raw.strip()
+    if raw.lower() in ("off", "none", "-"):
+        return None
+    m = re.fullmatch(r"(\d{1,2})\s*-\s*(\d{1,2})", raw)
+    if not m or not all(0 <= int(x) <= 23 for x in m.groups()):
+        raise ConfigError(f"{name} is invalid: {raw!r} (use START-END hours 0-23, e.g. 22-8, or off)")
+    start, end = int(m.group(1)), int(m.group(2))
+    if start == end:
+        return None
+    return start, end
+
+
+def is_quiet_time(now: float, weekday_rule: tuple[int, int] | None,
+                  weekend_rule: tuple[int, int] | None) -> bool:
+    """True if `now` (in ALERT_TIMEZONE) falls in quiet hours.
+
+    The rule of the day the moment falls on decides: Fri 23:00 uses the weekday
+    start (22), Sat 09:00 uses the weekend end (10), Mon 07:00 the weekday end (8).
+    """
+    local = datetime.fromtimestamp(now, _tz())
+    rule = weekend_rule if local.weekday() >= 5 else weekday_rule
+    if rule is None:
+        return False
+    start, end = rule
+    h = local.hour
+    if start < end:  # same-day window, e.g. 13-15
+        return start <= h < end
+    return h >= start or h < end  # crosses midnight, e.g. 22-8
+
+
+def quiet_now(now: float) -> bool:
+    try:
+        weekday = parse_quiet_hours(os.environ.get("QUIET_HOURS"), DEFAULT_QUIET_HOURS, "QUIET_HOURS")
+        weekend = parse_quiet_hours(os.environ.get("QUIET_HOURS_WEEKEND"),
+                                    DEFAULT_QUIET_HOURS_WEEKEND, "QUIET_HOURS_WEEKEND")
+    except ConfigError as exc:
+        warn(f"{exc}; quiet hours disabled")
+        return False
+    return is_quiet_time(now, weekday, weekend)
+
+
+def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = None,
+                  silent: bool = False) -> None:
     api = f"https://api.telegram.org/bot{token}/sendMessage"
     payload: dict[str, Any] = {
         "chat_id": chat_id,
@@ -758,6 +811,8 @@ def send_telegram(token: str, chat_id: str, text: str, thread_id: str | None = N
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if silent:
+        payload["disable_notification"] = True
     if thread_id:
         payload["message_thread_id"] = int(thread_id)
     data = json.dumps(payload).encode("utf-8")
@@ -943,13 +998,16 @@ def main(argv: list[str] | None = None) -> int:
 
     def deliver(messages: list[str]) -> bool:
         ok = True
+        silent = bool(messages) and quiet_now(time.time())
+        if silent:
+            log("Quiet hours: sending Telegram messages without sound.")
         for m in messages:
             if args.dry_run:
-                print("----- telegram message (dry-run, URL masked) -----")
+                print("----- telegram message (dry-run, URL masked" + (", silent" if silent else "") + ") -----")
                 print(REDACT.clean(m))
                 continue
             try:
-                send_telegram(token, chat_id, m, thread_id)
+                send_telegram(token, chat_id, m, thread_id, silent=silent)
             except Exception as exc:
                 error(str(exc))
                 ok = False
