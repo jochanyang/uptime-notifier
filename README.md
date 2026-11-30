@@ -16,6 +16,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **외부 cron으로 정확한 10분 주기 실행**: [cron-job.org](https://cron-job.org)가 GitHub API(`workflow_dispatch`)를 호출 (GitHub 스케줄 지연 회피)
 - **텔레그램 테스트 메시지** (`send_test_message`)
 - **정상 상태 요약**: 매일 09시·17시(설정 가능)에 하루 한 번씩 "이상 없음" 요약 전송. 실행 방식(cron-job.org, 수동)과 관계없이 같은 규칙
+- **무음 시간대**: 평일 22~08시, 토·일 22~10시엔 소리 없이 전송 (`QUIET_HOURS`, `QUIET_HOURS_WEEKEND`로 변경)
 - **결과 기록 API**: 매 실행마다 모든 대상의 성공/실패 기록을 지정한 API로 JSON POST (`REPORT_URL`)
 - 선택: 모니터 자체가 멈췄는지 감시하는 하트비트(`HEARTBEAT_URL`)
 - 의존성 없음 (Python 표준 라이브러리만 사용)
@@ -41,7 +42,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 5. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
 6. 이후엔 10분마다 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
 
-선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `REPORT_MODE`(기본 `always`).
+선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `QUIET_HOURS`(평일 무음, 기본 `22-8`), `QUIET_HOURS_WEEKEND`(주말 무음, 기본 `22-10`), `REPORT_MODE`(기본 `always`).
 
 ## 문서
 

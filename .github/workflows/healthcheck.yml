@@ -53,6 +53,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
           ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
+          QUIET_HOURS: ${{ vars.QUIET_HOURS }}
+          QUIET_HOURS_WEEKEND: ${{ vars.QUIET_HOURS_WEEKEND }}
         run: python3 scripts/healthcheck.py --test-message
 
       - name: Run health checks
@@ -69,6 +71,10 @@ jobs:
           ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
           # Hours (in ALERT_TIMEZONE) for the daily "all targets" summary; "off" disables.
           SUMMARY_HOURS: ${{ vars.SUMMARY_HOURS || '9,17' }}
+          # Quiet hours (START-END in ALERT_TIMEZONE): messages arrive without sound.
+          # Empty uses the defaults (weekdays 22-8, Sat/Sun 22-10); "off" disables.
+          QUIET_HOURS: ${{ vars.QUIET_HOURS }}
+          QUIET_HOURS_WEEKEND: ${{ vars.QUIET_HOURS_WEEKEND }}
           # The summary goes out only at SUMMARY_HOURS (once per slot), whoever
           # triggered the run, unless the send_summary input forces it.
           SUMMARY_FLAG: ${{ inputs.send_summary && '--summary' || '' }}

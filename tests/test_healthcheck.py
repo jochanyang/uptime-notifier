@@ -551,5 +551,86 @@ class ReportTests(Base):
             tg.assert_called_once()
 
 
+
+class QuietHoursTests(unittest.TestCase):
+    @staticmethod
+    def kst(y, mo, d, h, mi=0):
+        from datetime import datetime, timedelta, timezone
+        return datetime(y, mo, d, h, mi, tzinfo=timezone(timedelta(hours=9))).timestamp()
+
+    def quiet(self, ts, env=None):
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul", **(env or {})}), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+            return hc.quiet_now(ts)
+
+    def test_parse(self):
+        self.assertEqual(hc.parse_quiet_hours(None, "22-8", "Q"), (22, 8))
+        self.assertEqual(hc.parse_quiet_hours(" 23 - 7 ", "22-8", "Q"), (23, 7))
+        self.assertIsNone(hc.parse_quiet_hours("off", "22-8", "Q"))
+        for bad in ("22", "25-8", "a-b", "22-8-1"):
+            with self.assertRaises(hc.ConfigError):
+                hc.parse_quiet_hours(bad, "22-8", "Q")
+
+    def test_default_schedule(self):
+        # 2026-11-30 is a Monday; 2026-12-04 Friday; 12-05 Saturday; 12-06 Sunday.
+        cases = [
+            ((2026, 11, 30, 7, 59), True),    # Mon early morning
+            ((2026, 11, 30, 8, 0), False),    # Mon 08:00 -> sound
+            ((2026, 11, 30, 21, 59), False),
+            ((2026, 11, 30, 22, 0), True),    # weekday night
+            ((2026, 12, 4, 23, 0), True),     # Fri night
+            ((2026, 12, 5, 8, 30), True),     # Sat morning, quiet until 10
+            ((2026, 12, 5, 9, 59), True),
+            ((2026, 12, 5, 10, 0), False),
+            ((2026, 12, 5, 22, 30), True),    # Sat night
+            ((2026, 12, 6, 9, 0), True),      # Sun morning
+            ((2026, 12, 6, 15, 0), False),
+            ((2026, 12, 6, 23, 0), True),     # Sun night -> Mon
+            ((2026, 12, 7, 8, 30), False),    # Mon 08:30 -> sound
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.quiet(self.kst(*args)), expected)
+
+    def test_configurable_and_off(self):
+        mon_2230 = self.kst(2026, 11, 30, 22, 30)
+        self.assertFalse(self.quiet(mon_2230, {"QUIET_HOURS": "off"}))
+        self.assertFalse(self.quiet(mon_2230, {"QUIET_HOURS": "23-7"}))
+        self.assertTrue(self.quiet(self.kst(2026, 11, 30, 13), {"QUIET_HOURS": "12-14"}))
+        self.assertFalse(self.quiet(self.kst(2026, 12, 5, 9), {"QUIET_HOURS_WEEKEND": "off"}))
+        # an invalid value warns and disables instead of failing the run
+        self.assertFalse(self.quiet(mon_2230, {"QUIET_HOURS": "bad"}))
+
+    def test_send_payload(self):
+        sent = []
+
+        class Resp:
+            def __init__(self, req):
+                sent.append(json.loads(req.data.decode()))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        with mock.patch.object(hc.urllib.request, "urlopen", lambda req, timeout: Resp(req)):
+            hc.send_telegram("t", "1", "hi")
+            hc.send_telegram("t", "1", "hi", silent=True)
+        self.assertNotIn("disable_notification", sent[0])
+        self.assertIs(sent[1]["disable_notification"], True)
+
+    def test_main_passes_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42", "ALERT_TIMEZONE": "Asia/Seoul"}
+            for ts, expected in ((self.kst(2026, 11, 30, 23), True), (self.kst(2026, 11, 30, 12), False)):
+                with mock.patch.dict(os.environ, env), mock.patch.object(hc, "send_telegram") as tg, \
+                        mock.patch.object(hc.time, "time", return_value=ts), mock.patch("sys.stdout"):
+                    self.assertEqual(hc.main(["--test-message", "--state", os.path.join(d, "s.json")]), 0)
+                self.assertEqual(tg.call_args.kwargs["silent"], expected)
+
 if __name__ == "__main__":
     unittest.main()
