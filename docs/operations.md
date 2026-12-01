@@ -14,7 +14,7 @@ GitHub Actions 스케줄(`schedule`)은 실행이 수십 분씩 밀리거나 건
 **공개 저장소에서는 무료**입니다. cron-job.org가 1분마다 호출해도 표준 러너 사용은 무료이고 제한도 없습니다.
 비공개로 바꾸면 GitHub Free 플랜 기준 월 약 2,000분(Pro 약 3,000분)까지만 무료이고, 10분 주기(월 약 4,320분)는 초과합니다. 계산과 요금은 [cron-job.org 가이드의 요금](cron-job-org.md#4-요금)을 보세요.
 
-실행 시간을 줄이려면 대상 수가 많아도 병렬로 체크되니 문제없고, `timeout`과 `retries`를 너무 크게 잡지 않는 것이 중요합니다(장애 시 `timeout × (retries+1) + retry_delay × retries`만큼 걸림).
+실행 시간을 줄이려면 대상 수가 많아도 병렬로 체크되니 문제없고, `timeout`과 `retries`를 너무 크게 잡지 않는 것이 중요합니다(장애 시 `timeout × (retries+1) + retry_delay × retries`만큼 걸리고, 새 장애를 알리기 직전엔 재확인 `confirm_delay + timeout`과 원인 분석용 TCP 연결 최대 5초가 더해짐).
 
 ## 공개 저장소 보안 체크리스트
 

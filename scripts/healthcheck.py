@@ -16,12 +16,14 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import html
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import time
@@ -45,6 +47,7 @@ DEFAULTS: dict[str, Any] = {
     "timeout": 15,
     "retries": 2,
     "retry_delay": 3,
+    "confirm_delay": 30,
     "expected_status": ["200-399"],
     "follow_redirects": True,
     "verify_ssl": True,
@@ -158,6 +161,7 @@ class Target:
     reminder_minutes: int
     show_url: bool
     treat_429_as: str = "up"
+    confirm_delay: float = 30.0
     key: str = ""
 
     def full_url(self) -> str:
@@ -264,8 +268,9 @@ def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> T
     try:
         timeout = float(merged.get("timeout"))
         retry_delay = float(merged.get("retry_delay"))
+        confirm_delay = float(merged.get("confirm_delay"))
     except (TypeError, ValueError):
-        raise ConfigError(f"target '{name}': timeout / retry_delay must be numbers") from None
+        raise ConfigError(f"target '{name}': timeout / retry_delay / confirm_delay must be numbers") from None
     if timeout <= 0:
         raise ConfigError(f"target '{name}': timeout must be > 0")
 
@@ -288,6 +293,7 @@ def build_target(raw: dict[str, Any], defaults: dict[str, Any], index: int) -> T
         reminder_minutes=_as_int(merged.get("reminder_minutes"), "reminder_minutes", name),
         show_url=bool(merged.get("show_url", True)),
         treat_429_as=_treat_429(merged.get("treat_429_as"), name),
+        confirm_delay=max(confirm_delay, 0.0),
     )
 
 
@@ -357,6 +363,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 @dataclass
+class Probe:
+    """Low-level reachability of the target's host, used only to explain a failure."""
+    port: int
+    dns: str  # "ok" | "fail"
+    tcp: str  # "open" | "refused" | "timeout" | "unreachable" | "error" | "skipped"
+    tcp_ms: int | None = None
+    detail: str = ""  # may contain sensitive details: only goes to Telegram
+
+
+@dataclass
 class Result:
     target: Target
     ok: bool
@@ -366,6 +382,50 @@ class Result:
     attempts: int = 0
     rate_limited: bool = False  # final answer was 429 Too Many Requests
     retry_after: float | None = None  # seconds, from the Retry-After header
+    kind: str = ""  # failure category of the last attempt, see FAILURE_KINDS
+    history: list[str] | None = None  # kind of every failed attempt, oldest first
+    confirmed: bool = False  # failure was re-checked after confirm_delay
+    probe: Probe | None = None
+    cause: str = ""  # human readable verdict (Korean), set by diagnose()
+    evidence: list[str] | None = None  # facts behind the verdict
+
+
+# Failure categories and how they read in an alert.
+FAILURE_KINDS = {
+    "dns": "DNS 조회 실패",
+    "refused": "연결 거부",
+    "unreachable": "호스트 도달 불가",
+    "connect_timeout": "연결 타임아웃",
+    "read_timeout": "응답 대기 타임아웃",
+    "reset": "연결 끊김",
+    "ssl": "TLS 오류",
+    "http": "HTTP 오류 응답",
+    "content": "응답 내용 불일치",
+    "slow": "응답 지연",
+    "rate_limited": "요청 제한(429)",
+    "other": "기타 오류",
+}
+
+_UNREACHABLE_ERRNOS = {getattr(errno, n) for n in ("EHOSTUNREACH", "ENETUNREACH", "EHOSTDOWN") if hasattr(errno, n)}
+
+
+def classify_exception(exc: BaseException | str | None, connect_phase: bool) -> str:
+    """Map a socket/urllib error to one of FAILURE_KINDS."""
+    if isinstance(exc, socket.gaierror):
+        return "dns"
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "connect_timeout" if connect_phase else "read_timeout"
+    if isinstance(exc, (ssl.SSLError, ssl.CertificateError)):
+        return "ssl"
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return "reset"
+    if isinstance(exc, OSError) and exc.errno in _UNREACHABLE_ERRNOS:
+        return "unreachable"
+    if isinstance(exc, str) and "timed out" in exc.lower():
+        return "connect_timeout" if connect_phase else "read_timeout"
+    return "other"
 
 
 def _status_ok(status: int, ranges: list[tuple[int, int]]) -> bool:
@@ -405,29 +465,37 @@ def check_once(t: Target, user_agent: str) -> Result:
             except Exception:
                 body = b""
     except urllib.error.URLError as exc:
+        # urllib wraps errors raised while connecting (DNS, TCP, TLS handshake,
+        # sending the request) in URLError; errors while waiting for the
+        # response are raised as they are. That tells the two phases apart.
         reason = exc.reason
-        return Result(t, False, None, _ms(start), f"connection error: {reason}")
+        kind = classify_exception(reason, connect_phase=True)
+        if kind == "connect_timeout":
+            return Result(t, False, None, _ms(start), f"connect timeout after {t.timeout:g}s", kind=kind)
+        return Result(t, False, None, _ms(start), f"connection error: {reason}", kind=kind)
     except TimeoutError:
-        return Result(t, False, None, _ms(start), f"timeout after {t.timeout:g}s")
+        return Result(t, False, None, _ms(start), f"timeout after {t.timeout:g}s", kind="read_timeout")
     except (ssl.SSLError, OSError) as exc:
-        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
+        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}",
+                      kind=classify_exception(exc, connect_phase=False))
     except Exception as exc:  # defensive: never crash the whole run
-        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}")
+        kind = "reset" if "RemoteDisconnected" in type(exc).__name__ or "BadStatusLine" in type(exc).__name__ else "other"
+        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}", kind=kind)
 
     elapsed = _ms(start)
     if status == 429 and not _status_ok(status, t.expected_status):
         # The server is alive but throttling us. Whether that counts as up is
         # decided in check() after retries.
         return Result(t, False, status, elapsed, "rate limited (HTTP 429)",
-                      rate_limited=True, retry_after=retry_after)
+                      rate_limited=True, retry_after=retry_after, kind="rate_limited")
     if not _status_ok(status, t.expected_status):
-        return Result(t, False, status, elapsed, f"unexpected status {status}")
+        return Result(t, False, status, elapsed, f"unexpected status {status}", kind="http")
     if t.expected_body_contains is not None:
         text = body.decode("utf-8", errors="replace")
         if t.expected_body_contains not in text:
-            return Result(t, False, status, elapsed, "expected text not found in response body")
+            return Result(t, False, status, elapsed, "expected text not found in response body", kind="content")
     if t.max_response_ms is not None and elapsed > t.max_response_ms:
-        return Result(t, False, status, elapsed, f"slow response: {elapsed}ms > {t.max_response_ms}ms")
+        return Result(t, False, status, elapsed, f"slow response: {elapsed}ms > {t.max_response_ms}ms", kind="slow")
     return Result(t, True, status, elapsed)
 
 
@@ -454,20 +522,230 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 def check(t: Target, user_agent: str) -> Result:
     result = Result(t, False)
+    history: list[str] = []
     for attempt in range(1, t.retries + 2):
         result = check_once(t, user_agent)
         result.attempts = attempt
         if result.ok:
+            result.history = history
             return result
+        history.append(result.kind or "other")
         if attempt <= t.retries:
             delay = t.retry_delay
             if result.rate_limited and result.retry_after is not None:
                 delay = max(delay, min(result.retry_after, MAX_RETRY_AFTER))
             time.sleep(delay)
+    result.history = history
     if result.rate_limited and t.treat_429_as == "up":
         # Still 429 after retries: the service answered, it is just throttling.
         result.ok = True
     return result
+
+
+def recheck(r: Result, user_agent: str) -> Result:
+    """One more attempt after confirm_delay, before a failure is announced.
+
+    Restarts and reboots often take longer than the few seconds between the
+    normal retries, so this waits longer and then tries exactly once more.
+    """
+    time.sleep(r.target.confirm_delay)
+    again = check_once(r.target, user_agent)
+    again.attempts = r.attempts + 1
+    again.confirmed = True
+    history = list(r.history or [])
+    if not again.ok:
+        history.append(again.kind or "other")
+    again.history = history
+    if again.rate_limited and r.target.treat_429_as == "up":
+        again.ok = True
+    return again
+
+
+def needs_confirmation(r: Result, state: dict[str, Any]) -> bool:
+    """True if this failure would send a new "down" alert in this run."""
+    if r.ok or r.target.confirm_delay <= 0:
+        return False
+    s = state.get("targets", {}).get(r.target.key) or {}
+    if s.get("status") == "down":
+        return False  # already announced; reminders don't need a second look
+    return int(s.get("fail_count", 0)) + 1 >= r.target.alert_after
+
+
+# --------------------------------------------------------------------------
+# Failure diagnosis
+# --------------------------------------------------------------------------
+
+PROBE_TIMEOUT = 5.0
+
+
+def probe_host(t: Target, timeout: float = PROBE_TIMEOUT) -> Probe:
+    """Resolve the host and open a bare TCP connection to its port.
+
+    This separates "the machine/port is not there" from "the machine is there
+    but the web application does not answer".
+    """
+    parts = urllib.parse.urlsplit(t.url)
+    host = parts.hostname or ""
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        port = 443 if parts.scheme.lower() == "https" else 80
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return Probe(port, "fail", "skipped", detail=str(exc))
+    except Exception as exc:  # pragma: no cover - defensive
+        return Probe(port, "fail", "skipped", detail=f"{type(exc).__name__}: {exc}")
+    for info in infos:
+        REDACT.add(info[4][0])  # resolved IPs are as sensitive as the hostname
+
+    last: Probe | None = None
+    for family, socktype, proto, _, addr in infos[:4]:
+        start = time.monotonic()
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(addr)
+            return Probe(port, "ok", "open", _ms(start))
+        except Exception as exc:
+            kind = classify_exception(exc, connect_phase=True)
+            tcp = {"refused": "refused", "connect_timeout": "timeout", "unreachable": "unreachable"}.get(kind, "error")
+            last = Probe(port, "ok", tcp, _ms(start), f"{type(exc).__name__}: {exc}")
+            if tcp == "refused":
+                return last  # a definite answer from the host
+        finally:
+            sock.close()
+    return last or Probe(port, "ok", "error", detail="no address")
+
+
+_GATEWAY_STATUS = {
+    502: ("⚙️ 애플리케이션 다운 추정", "프록시(웹서버)는 응답하지만 뒤쪽 애플리케이션에 연결하지 못함(502)"),
+    503: ("⚙️ 서비스 일시 중단", "서버는 켜져 있으나 서비스가 기동 중이거나 과부하/점검 중(503)"),
+    504: ("🐢 애플리케이션 응답 지연", "프록시(웹서버)는 응답하지만 뒤쪽 애플리케이션이 제때 응답하지 않음(504)"),
+    520: ("⚙️ 원본 서버 비정상 응답", "Cloudflare가 원본 서버에서 알 수 없는 응답을 받음(520)"),
+    521: ("🔌 원본 서버 꺼짐 추정", "Cloudflare가 원본 서버 연결을 거부당함(521)"),
+    522: ("🔌 원본 서버 응답 없음", "Cloudflare가 원본 서버에 연결하지 못함, 타임아웃(522)"),
+    523: ("🔌 원본 서버 도달 불가", "Cloudflare가 원본 서버까지 도달하지 못함(523)"),
+    524: ("🐢 원본 서버 응답 지연", "원본 서버에 연결은 됐지만 응답이 너무 늦음(524)"),
+    525: ("🔒 원본 TLS 오류", "Cloudflare와 원본 서버 사이 TLS 협상 실패(525)"),
+    526: ("🔒 원본 인증서 오류", "원본 서버 인증서가 유효하지 않음(526)"),
+}
+
+_TIMEOUT_KINDS = {"connect_timeout", "read_timeout"}
+_NO_ANSWER_KINDS = {"connect_timeout", "unreachable"}
+
+
+def _history_text(history: list[str]) -> str:
+    counts: dict[str, int] = {}
+    for k in history:
+        counts[k] = counts.get(k, 0) + 1
+    return ", ".join(f"{FAILURE_KINDS.get(k, k)} ×{n}" if n > 1 else FAILURE_KINDS.get(k, k)
+                     for k, n in counts.items())
+
+
+def diagnose(r: Result, probe: Probe | None = None) -> tuple[str, list[str]]:
+    """Explain a failed result: (verdict, evidence). Never raises."""
+    t = r.target
+    kind = r.kind or "other"
+    history = r.history or [kind]
+    evidence: list[str] = []
+    verdict = "❓ 원인 불명"
+
+    if r.status is not None:
+        if r.status in _GATEWAY_STATUS:
+            verdict, why = _GATEWAY_STATUS[r.status]
+            evidence.append(why)
+        elif kind == "content":
+            verdict = "⚙️ 서버는 응답, 내용 이상"
+            evidence.append(f"HTTP {r.status} 응답이지만 기대한 문구가 없음")
+        elif kind == "slow":
+            verdict = "🐢 응답 지연"
+            evidence.append(f"응답은 왔지만 {r.elapsed_ms}ms로 기준({t.max_response_ms}ms) 초과")
+        elif r.status >= 500:
+            verdict = "⚙️ 서버 내부 오류"
+            evidence.append(f"서버는 켜져 있고 응답했지만 HTTP {r.status} (애플리케이션 오류)")
+        elif r.status == 429:
+            verdict = "⚙️ 요청 제한"
+            evidence.append("서버가 요청을 제한하고 있음(429)")
+        else:
+            verdict = "⚙️ 예상과 다른 응답"
+            evidence.append(f"서버는 켜져 있고 응답했지만 HTTP {r.status}")
+        if r.elapsed_ms is not None:
+            evidence.append(f"응답 시간 {r.elapsed_ms}ms")
+    else:
+        label = FAILURE_KINDS.get(kind, kind)
+        if kind in _TIMEOUT_KINDS:
+            phase = "연결 단계" if kind == "connect_timeout" else "연결 후 응답 대기 중"
+            evidence.append(f"HTTP 요청: {phase} {t.timeout:g}초 타임아웃")
+        elif kind != "other":
+            evidence.append(f"HTTP 요청: {label}")
+        if probe is not None:
+            if probe.dns == "fail":
+                evidence.append("DNS 조회 실패")
+            elif probe.tcp == "open":
+                evidence.append(f"TCP {probe.port} 포트 직접 연결: 성공({probe.tcp_ms}ms)")
+            elif probe.tcp == "refused":
+                evidence.append(f"TCP {probe.port} 포트 직접 연결: 거부됨")
+            elif probe.tcp == "timeout":
+                evidence.append(f"TCP {probe.port} 포트 직접 연결: {PROBE_TIMEOUT:g}초간 응답 없음")
+            elif probe.tcp == "unreachable":
+                evidence.append(f"TCP {probe.port} 포트 직접 연결: 호스트 도달 불가")
+            elif probe.tcp == "error":
+                evidence.append(f"TCP {probe.port} 포트 직접 연결: 오류")
+        tcp = probe.tcp if probe else ""
+
+        if kind == "dns" or (probe and probe.dns == "fail"):
+            verdict = "🌐 DNS 문제"
+        elif kind == "ssl":
+            verdict = "🔒 TLS/인증서 오류"
+        elif tcp == "refused" or (not tcp and kind == "refused"):
+            verdict = "⚙️ 서버는 켜져 있음, 서비스 꺼짐"
+        elif tcp in ("timeout", "unreachable") or (not tcp and kind in _NO_ANSWER_KINDS):
+            verdict = "🔌 서버 꺼짐 또는 네트워크 단절 추정"
+        elif tcp == "open" and kind == "read_timeout":
+            verdict = "🐢 응답 지연 (서버는 켜져 있음)"
+        elif tcp == "open" and kind == "connect_timeout":
+            verdict = "🐢 연결 지연 (서버는 켜져 있음)"
+        elif tcp == "open" and kind == "refused":
+            verdict = "⚙️ 서비스 재시작 중 추정"
+        elif kind == "reset":
+            verdict = "⚙️ 연결 끊김 (서비스 재시작/과부하 추정)"
+        elif not tcp and kind == "read_timeout":
+            verdict = "🐢 응답 지연"
+        if r.elapsed_ms is not None and kind not in _TIMEOUT_KINDS | {"refused", "dns"}:
+            evidence.append(f"실패까지 {r.elapsed_ms}ms")
+
+    # The pattern over the attempts often says more than the last one.
+    if len(history) > 1:
+        evidence.append(f"시도 {len(history)}회: {_history_text(history)}")
+        no_answer = any(k in _NO_ANSWER_KINDS for k in history)
+        if no_answer and history[-1] == "refused":
+            evidence.append("응답 없음 → 연결 거부로 바뀜: 서버 재부팅 직후 서비스가 아직 안 뜬 상태일 수 있음")
+        elif history[0] == "refused" and history[-1] in _NO_ANSWER_KINDS:
+            evidence.append("연결 거부 → 응답 없음으로 바뀜: 서버가 종료/재부팅 중일 수 있음")
+        elif any(k in _TIMEOUT_KINDS for k in history) and any(k not in _TIMEOUT_KINDS for k in history):
+            evidence.append("실패 유형이 시도마다 달라 불안정한 상태")
+    if r.confirmed and r.target.confirm_delay > 0:
+        evidence.append(f"{r.target.confirm_delay:g}초 후 재확인에서도 실패")
+    return verdict, evidence
+
+
+def explain_failures(results: list[Result], workers: int = 8) -> None:
+    """Fill cause/evidence on failed results, probing hosts when there was no HTTP answer."""
+    failed = [r for r in results if not r.ok]
+    if not failed:
+        return
+
+    def work(r: Result) -> None:
+        try:
+            if r.status is None and r.kind != "dns":
+                r.probe = probe_host(r.target)
+            r.cause, r.evidence = diagnose(r, r.probe)
+        except Exception as exc:  # defensive: an explanation must never break alerting
+            r.cause, r.evidence = "❓ 원인 분석 실패", [type(exc).__name__]
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(failed)))) as pool:
+        list(pool.map(work, failed))
 
 
 # --------------------------------------------------------------------------
@@ -605,6 +883,16 @@ def _status_text(r: Result) -> str:
     return f"오류 : {html.escape(r.error or 'unknown')}"
 
 
+def _cause_text(r: Result, indent: str) -> str:
+    """Extra lines with the diagnosed cause of a failure (empty if not diagnosed)."""
+    if r.ok or not r.cause:
+        return ""
+    text = f"\n{indent}원인 : {html.escape(r.cause)}"
+    for item in r.evidence or []:
+        text += f"\n{indent}  - {html.escape(item)}"
+    return text
+
+
 def _duration_suffix(ev: Event, now: float) -> str:
     if ev.down_since is None:
         return ""
@@ -673,7 +961,8 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
             when = now
         header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
         entries = [
-            (None, f"{i}) {_target_label(e.result.target)}\n   {_status_text(e.result)}{_duration_suffix(e, now)}")
+            (None, f"{i}) {_target_label(e.result.target)}\n   {_status_text(e.result)}{_duration_suffix(e, now)}"
+                   f"{_cause_text(e.result, '   ')}")
             for i, e in enumerate(group, 1)
         ]
         return _pack(header, entries, limit)
@@ -684,7 +973,8 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
         group = by_kind[kind]
         section = f"{_KINDS[kind][2]} ({len(group)}건)"
         for e in group:
-            entries.append((section, f"• {_target_label(e.result.target)}\n  {_status_text(e.result)}{_duration_suffix(e, now)}"))
+            entries.append((section, f"• {_target_label(e.result.target)}\n  {_status_text(e.result)}"
+                                     f"{_duration_suffix(e, now)}{_cause_text(e.result, '  ')}"))
     return _pack(header, entries, limit)
 
 
@@ -746,7 +1036,8 @@ def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_L
         else:
             status = _status_text(r)
         icon = "✅" if r.ok else "💀"
-        entries.append((None, f"{i}) {icon} {_target_label(r.target)}\n   {status}"))
+        cause = f"\n   원인 : {html.escape(r.cause)}" if not r.ok and r.cause else ""
+        entries.append((None, f"{i}) {icon} {_target_label(r.target)}\n   {status}{cause}"))
     return _pack(header, entries, limit)
 
 
@@ -896,6 +1187,9 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
             "response_ms": r.elapsed_ms,
             "attempts": r.attempts,
             "error": (r.error or None) if not r.ok else None,
+            "failure_kind": (r.kind or None) if not r.ok else None,
+            "cause": (r.cause or None) if not r.ok else None,
+            "cause_evidence": (r.evidence or None) if not r.ok else None,
             "rate_limited": r.rate_limited,
             "state": s.get("status", "up"),
             "consecutive_failures": int(s.get("fail_count", 0)),
@@ -1036,17 +1330,30 @@ def main(argv: list[str] | None = None) -> int:
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         results = list(pool.map(lambda t: check(t, ua), targets))
 
+    now = time.time()
+    state = load_state(args.state)
+
+    # Before announcing a new outage, wait a little and look once more.
+    pending = [i for i, r in enumerate(results) if needs_confirmation(r, state)]
+    if pending:
+        log(f"Re-checking {len(pending)} failed target(s) before alerting...")
+        with ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(pending)))) as pool:
+            for i, again in zip(pending, pool.map(lambda i: recheck(results[i], ua), pending)):
+                results[i] = again
+        now = time.time()
+
+    explain_failures(results, args.workers)
+
     for r in results:
         if r.ok and r.rate_limited:
             log(f"  [UP]   {r.target.name}: HTTP 429 rate limited, counted as up (attempts: {r.attempts})")
         elif r.ok:
-            log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts})")
+            note = ", passed on re-check" if r.confirmed else ""
+            log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts}{note})")
         else:
             # Error details may include hostnames; REDACT removes known values.
-            log(f"  [DOWN] {r.target.name}: {r.error} (attempts: {r.attempts})")
+            log(f"  [DOWN] {r.target.name}: {r.error} (attempts: {r.attempts}) -> {r.cause}")
 
-    now = time.time()
-    state = load_state(args.state)
     events = apply_results(state, results, now)
     messages = build_messages(events, now, run_url)
 

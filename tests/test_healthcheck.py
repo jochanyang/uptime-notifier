@@ -16,6 +16,7 @@ import healthcheck as hc  # noqa: E402
 class Handler(BaseHTTPRequestHandler):
     last_request: dict = {}
     flaky_calls = 0
+    flaky503_calls = 0
 
     def log_message(self, *args):
         pass
@@ -39,8 +40,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Retry-After", "1")
             self.end_headers()
             return
+        if self.path.startswith("/flaky503"):
+            Handler.flaky503_calls += 1
+            if Handler.flaky503_calls == 1:
+                self.send_response(503)
+                self.end_headers()
+                return
         if self.path.startswith("/fail"):
             code, text = 503, "down"
+        elif self.path.startswith("/gateway"):
+            code, text = 502, "bad gateway"
         elif self.path.startswith("/redirect"):
             self.send_response(302)
             self.send_header("Location", "/ok")
@@ -75,7 +84,7 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def targets(self, items, defaults=None):
-        cfg = {"defaults": {"retries": 0, "retry_delay": 0, **(defaults or {})}, "targets": items}
+        cfg = {"defaults": {"retries": 0, "retry_delay": 0, "confirm_delay": 0, **(defaults or {})}, "targets": items}
         return hc.load_targets(json.dumps(cfg), "secret")
 
 
@@ -274,7 +283,7 @@ class SummaryTests(Base):
         self.assertIn("2) 💀 URL: https://b.example/\n   오류 : timeout after 15s", bad[0])
 
     def _run_main(self, d, extra_env, argv=()):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42", **extra_env}
         with mock.patch.dict(os.environ, env), mock.patch.object(hc, "send_telegram") as tg, \
                 mock.patch.object(hc.time, "time", return_value=self.T9), mock.patch("sys.stdout"):
@@ -452,7 +461,7 @@ class OutputTests(Base):
         self.assertIn("https://svc.example/?a=1&amp;b=2", msg)
 
     def test_main_dry_run_does_not_leak(self):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
             {"name": "ok", "url": self.base + "/ok"},
             {"name": "bad", "url": self.base + "/fail"},
         ]})
@@ -473,7 +482,7 @@ class OutputTests(Base):
                 self.assertEqual(len(json.load(f)["targets"]), 2)
 
     def test_send_failure_keeps_state(self):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
                 mock.patch.object(hc, "send_telegram", side_effect=RuntimeError("boom")), \
@@ -513,7 +522,7 @@ class ReportTests(Base):
         self.assertIsNone(payload["results"][0]["error"])
 
     def test_main_reports_successful_run_by_default(self):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
                "REPORT_URL": self.base + "/report"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
@@ -525,7 +534,7 @@ class ReportTests(Base):
         self.assertEqual(json.loads(Handler.last_request["body"])["summary"], {"total": 1, "up": 1, "down": 0})
 
     def test_main_sends_report_on_failure(self):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
             {"name": "ok", "url": self.base + "/ok"},
             {"name": "bad", "url": self.base + "/fail"},
         ]})
@@ -541,7 +550,7 @@ class ReportTests(Base):
         self.assertEqual(body["summary"]["down"], 1)
 
     def test_report_failure_does_not_block_alerts(self):
-        cfg = json.dumps({"defaults": {"retries": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
                "REPORT_URL": self.base + "/report"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
@@ -550,6 +559,143 @@ class ReportTests(Base):
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
             tg.assert_called_once()
 
+
+
+class DiagnosisTests(Base):
+    """Retry before alerting, and the cause shown in the alert."""
+
+    def _closed_port(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()  # nothing listens here any more: connections are refused
+        return port
+
+    def test_refused_means_service_down(self):
+        t = self.targets([{"name": "c", "url": f"http://127.0.0.1:{self._closed_port()}/", "timeout": 2}])[0]
+        r = hc.check(t, "ua")
+        self.assertEqual(r.kind, "refused")
+        hc.explain_failures([r])
+        self.assertEqual(r.probe.tcp, "refused")
+        self.assertIn("서비스 꺼짐", r.cause)
+        self.assertTrue(any("연결 거부" in e for e in r.evidence))
+
+    def test_read_timeout_with_open_port_means_slow(self):
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)  # accepts TCP connections, never answers HTTP
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        t = self.targets([{"name": "s", "url": f"http://127.0.0.1:{port}/", "timeout": 0.5}])[0]
+        r = hc.check(t, "ua")
+        self.assertEqual(r.kind, "read_timeout")
+        self.assertIn("timeout after 0.5s", r.error)
+        hc.explain_failures([r])
+        self.assertEqual(r.probe.tcp, "open")
+        self.assertIn("응답 지연", r.cause)
+        self.assertIn("서버는 켜져 있음", r.cause)
+
+    def test_classify_exceptions(self):
+        import socket
+        self.assertEqual(hc.classify_exception(socket.gaierror(-2, "Name or service not known"), True), "dns")
+        self.assertEqual(hc.classify_exception(TimeoutError("timed out"), True), "connect_timeout")
+        self.assertEqual(hc.classify_exception(TimeoutError("timed out"), False), "read_timeout")
+        self.assertEqual(hc.classify_exception(OSError(hc.errno.EHOSTUNREACH, "No route to host"), True),
+                         "unreachable")
+        self.assertEqual(hc.classify_exception(ConnectionResetError(), False), "reset")
+
+    def test_no_tcp_answer_means_host_down(self):
+        t = self.targets([{"name": "h", "url": "https://h.example/", "timeout": 15}])[0]
+        r = hc.Result(t, False, None, 15000, "connect timeout after 15s", 3, kind="connect_timeout",
+                      history=["connect_timeout"] * 3)
+        cause, evidence = hc.diagnose(r, hc.Probe(443, "ok", "timeout", 5000))
+        self.assertIn("서버 꺼짐", cause)
+        self.assertIn("HTTP 요청: 연결 단계 15초 타임아웃", evidence)
+        self.assertIn("TCP 443 포트 직접 연결: 5초간 응답 없음", evidence)
+        self.assertIn("시도 3회: 연결 타임아웃 ×3", evidence)
+
+    def test_connect_timeout_with_open_port_means_delay(self):
+        t = self.targets([{"name": "h", "url": "https://h.example/"}])[0]
+        r = hc.Result(t, False, None, 15000, "connect timeout after 15s", 1, kind="connect_timeout")
+        cause, _ = hc.diagnose(r, hc.Probe(443, "ok", "open", 40))
+        self.assertIn("연결 지연", cause)
+
+    def test_dns_failure(self):
+        t = self.targets([{"name": "h", "url": "https://h.example/"}])[0]
+        r = hc.Result(t, False, None, 3, "connection error: ...", 1, kind="dns")
+        self.assertIn("DNS", hc.diagnose(r)[0])
+
+    def test_gateway_status(self):
+        t = self.targets([{"name": "g", "url": self.base + "/gateway"}])[0]
+        r = hc.check(t, "ua")
+        hc.explain_failures([r])
+        self.assertIsNone(r.probe)  # the server answered: no need to probe
+        self.assertIn("애플리케이션 다운", r.cause)
+        self.assertTrue(any("502" in e for e in r.evidence))
+
+    def test_reboot_pattern_hint(self):
+        t = self.targets([{"name": "h", "url": "https://h.example/", "confirm_delay": 30}])[0]
+        r = hc.Result(t, False, None, 2, "connection error: refused", 4, kind="refused",
+                      history=["connect_timeout", "connect_timeout", "connect_timeout", "refused"], confirmed=True)
+        cause, evidence = hc.diagnose(r, hc.Probe(443, "ok", "refused", 1))
+        self.assertIn("서비스 꺼짐", cause)
+        self.assertTrue(any("재부팅" in e for e in evidence))
+        self.assertTrue(any("재확인에서도 실패" in e for e in evidence))
+
+    def test_needs_confirmation(self):
+        t, = self.targets([{"name": "a", "url": "https://a.example/", "confirm_delay": 30, "alert_after": 2}])
+        bad = hc.Result(t, False, 503, 5, "unexpected status 503", 1)
+        state = {"version": 1, "targets": {}}
+        self.assertFalse(hc.needs_confirmation(bad, state))  # first of 2 failures: no alert yet
+        state["targets"][t.key] = {"status": "up", "fail_count": 1}
+        self.assertTrue(hc.needs_confirmation(bad, state))
+        state["targets"][t.key] = {"status": "down", "fail_count": 5}
+        self.assertFalse(hc.needs_confirmation(bad, state))  # already announced
+        t.confirm_delay = 0
+        state["targets"][t.key] = {"status": "up", "fail_count": 1}
+        self.assertFalse(hc.needs_confirmation(bad, state))
+
+    def _run_main(self, cfg):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"TARGETS_JSON": json.dumps(cfg)}), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch("sys.stdout") as out:
+            code = hc.main(["--dry-run", "--state", os.path.join(d, "s.json")])
+            printed = "".join(c.args[0] for c in out.write.call_args_list)
+        return code, printed, sleep
+
+    def test_recheck_passes_no_alert(self):
+        Handler.flaky503_calls = 0
+        code, printed, sleep = self._run_main({"defaults": {"retries": 0, "confirm_delay": 30},
+                                               "targets": [{"name": "f", "url": self.base + "/flaky503"}]})
+        self.assertEqual(code, 0)
+        self.assertEqual(Handler.flaky503_calls, 2)
+        sleep.assert_any_call(30.0)
+        self.assertNotIn("헬스체크 비정상 감지", printed)
+        self.assertIn("passed on re-check", printed)
+
+    def test_recheck_fails_alert_has_cause(self):
+        code, printed, _ = self._run_main({"defaults": {"retries": 0, "confirm_delay": 30},
+                                           "targets": [{"name": "g", "url": self.base + "/gateway"}]})
+        self.assertEqual(code, 0)
+        self.assertIn("헬스체크 비정상 감지", printed)
+        self.assertIn("원인 : ⚙️ 애플리케이션 다운 추정", printed)
+        self.assertIn("30초 후 재확인에서도 실패", printed)
+        self.assertIn("시도 2회: HTTP 오류 응답 ×2", printed)
+
+    def test_message_without_diagnosis_is_unchanged(self):
+        t, = self.targets([{"name": "a", "url": "https://a.example/"}])
+        r = hc.Result(t, False, None, 5, "timeout after 15s", 3)
+        msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
+        self.assertNotIn("원인", msg)
+
+    def test_config_validation(self):
+        with self.assertRaises(hc.ConfigError):
+            hc.load_targets(json.dumps([{"name": "a", "url": "https://x.io", "confirm_delay": "soon"}]), "")
+        ts = hc.load_targets(json.dumps([{"name": "a", "url": "https://x.io"}]), "")
+        self.assertEqual(ts[0].confirm_delay, 30.0)
 
 
 class QuietHoursTests(unittest.TestCase):
