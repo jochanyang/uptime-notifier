@@ -520,6 +520,73 @@ class ReportTests(Base):
                          ("bad", False, 503, "down", "down"))
         self.assertEqual(bad["down_since"], "2023-11-14T22:13:20Z")
         self.assertIsNone(payload["results"][0]["error"])
+        self.assertEqual(payload["runner"], {})
+        self.assertIsNone(payload["results"][0]["probe"])
+
+    def test_payload_has_runner_attempts_and_probe(self):
+        results = self._results()
+        bad = results[1]
+        bad.status, bad.kind, bad.history, bad.confirmed = None, "connect_timeout", ["connect_timeout"] * 2, True
+        bad.probe = hc.Probe(443, "ok", "timeout", 3001, "x", ips=["203.0.113.10", "2001:db8::1"])
+        state = {"version": 1, "targets": {}}
+        events = hc.apply_results(state, results, 1_700_000_000)
+        runner = {"os": "Linux", "region": "eastus2"}
+        payload = hc.build_report(results, events, state, 1_700_000_000, None, runner)
+        self.assertEqual(payload["runner"], runner)
+        item = payload["results"][1]
+        self.assertEqual(item["attempt_kinds"], ["connect_timeout", "connect_timeout"])
+        self.assertTrue(item["confirmed"])
+        self.assertEqual(item["probe"], {"dns": "ok", "tcp": "timeout", "tcp_ms": 3001, "port": 443,
+                                         "resolved_ips": ["203.0.113.10", "2001:db8::1"]})
+        self.assertNotIn("detail", item["probe"])  # probe detail stays Telegram-only
+        ok_item = payload["results"][0]
+        self.assertIsNone(ok_item["attempt_kinds"])
+        self.assertIsNone(ok_item["confirmed"])
+
+    def test_probe_keeps_resolved_ips(self):
+        t = self.targets([{"name": "ok", "url": self.base + "/ok"}])[0]
+        probe = hc.probe_host(t)
+        self.assertEqual(probe.tcp, "open")
+        self.assertIn("127.0.0.1", probe.ips)
+
+    def test_runner_info_from_env(self):
+        env = {"RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "RUNNER_NAME": "GitHub Actions 7",
+               "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_REGION": "westus2"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(hc, "azure_region") as imds:
+            info = hc.runner_info()
+            imds.assert_not_called()  # explicit RUNNER_REGION wins
+        self.assertEqual(info, {"os": "Linux", "arch": "X64", "name": "GitHub Actions 7",
+                                "environment": "github-hosted", "region": "westus2"})
+
+    def test_runner_region_from_imds_only_in_actions(self):
+        with mock.patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "github-hosted"}), \
+                mock.patch.object(hc, "azure_region", return_value="eastus") as imds:
+            os.environ.pop("RUNNER_REGION", None)
+            with mock.patch.object(hc, "IN_ACTIONS", True):
+                self.assertEqual(hc.runner_info()["region"], "eastus")
+            with mock.patch.object(hc, "IN_ACTIONS", False):
+                self.assertIsNone(hc.runner_info()["region"])
+            with mock.patch.object(hc, "IN_ACTIONS", True), \
+                    mock.patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}):
+                self.assertIsNone(hc.runner_info()["region"])
+            self.assertEqual(imds.call_count, 1)
+
+    def test_azure_region_rejects_garbage_and_errors(self):
+        class Resp:
+            def __init__(self, body): self.body = body
+            def read(self, n): return self.body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        for body, expected in ((b"eastus2\n", "eastus2"), (b"<html>", None)):
+            opener = mock.Mock()
+            opener.open.return_value = Resp(body)
+            with mock.patch("urllib.request.build_opener", return_value=opener):
+                self.assertEqual(hc.azure_region(), expected)
+        opener = mock.Mock()
+        opener.open.side_effect = OSError("no route")
+        with mock.patch("urllib.request.build_opener", return_value=opener):
+            self.assertIsNone(hc.azure_region())
 
     def test_main_reports_successful_run_by_default(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})

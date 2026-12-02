@@ -303,6 +303,7 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
   "source": "uptime-notifier",
   "checked_at": "2026-11-28T03:07:12Z",
   "run_url": "https://github.com/<owner>/<repo>/actions/runs/123456789",
+  "runner": { "os": "Linux", "arch": "X64", "name": "GitHub Actions 12", "environment": "github-hosted", "region": "eastus2" },
   "summary": { "total": 2, "up": 1, "down": 1 },
   "results": [
     {
@@ -317,6 +318,9 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
       "failure_kind": null,
       "cause": null,
       "cause_evidence": null,
+      "attempt_kinds": null,
+      "confirmed": null,
+      "probe": null,
       "rate_limited": false,
       "state": "up",
       "consecutive_failures": 0,
@@ -335,6 +339,9 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
       "failure_kind": "http",
       "cause": "⚙️ 서비스 일시 중단",
       "cause_evidence": ["서버는 켜져 있으나 서비스가 기동 중이거나 과부하/점검 중(503)", "응답 시간 95ms", "시도 4회: HTTP 오류 응답 ×4", "30초 후 재확인에서도 실패"],
+      "attempt_kinds": ["http", "http", "http", "http"],
+      "confirmed": true,
+      "probe": null,
       "rate_limited": false,
       "state": "down",
       "consecutive_failures": 1,
@@ -353,6 +360,10 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
 | `error` | 실패 이유. 성공이면 `null` |
 | `failure_kind` | 실패 종류 `dns` / `refused` / `unreachable` / `connect_timeout` / `read_timeout` / `reset` / `ssl` / `http` / `content` / `slow` / `rate_limited` / `other`. 성공이면 `null` |
 | `cause`, `cause_evidence` | [장애 원인 분석](#장애-원인-분석) 결과와 근거 목록. 성공이면 `null` |
+| `runner` | 실행한 러너: `os`, `arch`, `name`, `environment`, `region`. `region`은 환경 변수 `RUNNER_REGION`(셀프 호스티드 러너용)이 있으면 그 값, 없으면 GitHub 호스티드 러너(Azure)의 메타데이터 서비스에서 2초 안에 읽고, 못 읽으면 `null`. 러너 공인 IP는 받는 API가 접속 IP로 알 수 있어 따로 보내지 않음 |
+| `attempt_kinds` | 실패한 시도들의 종류(오래된 순). 성공이면 `null` |
+| `confirmed` | `confirm_delay` 뒤 재확인까지 했는지. 성공이면 `null` |
+| `probe` | HTTP 응답이 없던 실패에서 원인 분석용으로 직접 확인한 결과: `dns`(`ok`/`fail`), `tcp`(`open`/`refused`/`timeout`/`unreachable`/`error`/`skipped`), `tcp_ms`, `port`, `resolved_ips`(DNS로 해석된 서버 IP). 그 외엔 `null` |
 | `attempts` | 이번 실행에서 시도한 횟수 (재확인 포함) |
 | `state` | 알림 기준 상태 `up` / `down` (`alert_after` 반영) |
 | `consecutive_failures` | 연속 실패한 실행 횟수 |
@@ -360,6 +371,8 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
 | `event` | 이번 실행에서 보낸 알림 종류 `down` / `still_down` / `recovered`, 없으면 `null` |
 
 - `url`은 쿼리 파라미터를 붙이기 전의 원래 주소입니다. 헤더·바디는 보내지 않습니다.
+- `resolved_ips`, `url`처럼 민감한 값은 리포트 API로만 가고 공개 실행 로그에는 찍히지 않습니다.
+- 받는 쪽 예시: backend-java의 `POST /api/uptime/reports` (OpenSearch에 저장, `REPORT_HEADERS`에 `{"X-Api-Key":"..."}`).
 - 리포트 API 호출이 실패해도 텔레그램 알림은 그대로 나가고 워크플로도 실패하지 않습니다(로그에 경고만 남음).
 - 받는 API는 2xx로 응답하면 됩니다. 응답 본문은 보지 않습니다.
 - 로컬에서 `--dry-run`으로 실행하면 보낼 페이로드를 출력만 합니다.
