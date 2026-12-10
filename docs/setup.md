@@ -100,6 +100,8 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 | `QUIET_HOURS` | `22-8` | 평일(월~금) 무음 시간대. 이 시간엔 소리 없이 전송. 끄려면 `off` → [무음 시간대](configuration.md#무음-시간대-야간주말-아침) |
 | `QUIET_HOURS_WEEKEND` | `22-10` | 토·일 무음 시간대 (아침 10시까지 무음) |
 | `REPORT_MODE` | `all` | 리포트 API 전송 범위: `all`(기본, 성공·실패 전체), `error`(실패 대상만) |
+| `RECOVERY_WATCH_SECONDS` | `450` | 장애 시 복구 추적 최대 시간(초, 실행 시작 기준). 끄려면 `0` 또는 `off` → [적응형 복구 추적](configuration.md#적응형-복구-추적-recovery_watch_) |
+| `RECOVERY_WATCH_INTERVAL` | `60` | 장애 시 복구 추적 체크 간격(초, 최소 `5`) |
 
 ## 4. Actions 권한·보안 설정 확인
 
