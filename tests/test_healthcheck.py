@@ -17,6 +17,7 @@ class Handler(BaseHTTPRequestHandler):
     last_request: dict = {}
     flaky_calls = 0
     flaky503_calls = 0
+    fail_counts: dict[str, int] = {}
 
     def log_message(self, *args):
         pass
@@ -33,6 +34,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _respond(self):
         self._record()
+        if self.path in Handler.fail_counts:
+            if Handler.fail_counts[self.path] > 0:
+                Handler.fail_counts[self.path] -= 1
+                self.send_response(503)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(b'{"status":"ok"}')
+            return
         if self.path.startswith("/ratelimit") or (self.path.startswith("/flaky429") and Handler.flaky_calls == 0):
             if self.path.startswith("/flaky429"):
                 Handler.flaky_calls += 1
@@ -903,6 +916,213 @@ class QuietHoursTests(unittest.TestCase):
                         mock.patch.object(hc.time, "time", return_value=ts), mock.patch("sys.stdout"):
                     self.assertEqual(hc.main(["--test-message", "--state", os.path.join(d, "s.json")]), 0)
                 self.assertEqual(tg.call_args.kwargs["silent"], expected)
+
+class RecoveryWatchTests(Base):
+    def setUp(self):
+        super().setUp()
+        Handler.fail_counts = {}
+
+    def test_parse_config(self):
+        self.assertEqual(hc.parse_watch_seconds(None), 0.0)
+        self.assertEqual(hc.parse_watch_seconds(""), 0.0)
+        self.assertEqual(hc.parse_watch_seconds("0"), 0.0)
+        self.assertEqual(hc.parse_watch_seconds("off"), 0.0)
+        self.assertEqual(hc.parse_watch_seconds("450"), 450.0)
+        for bad in ("abc", "-1"):
+            with self.assertRaises(hc.ConfigError):
+                hc.parse_watch_seconds(bad)
+
+        self.assertEqual(hc.parse_watch_interval(None), 60.0)
+        self.assertEqual(hc.parse_watch_interval("30"), 30.0)
+        for bad in ("abc", "0", "4"):
+            with self.assertRaises(hc.ConfigError):
+                hc.parse_watch_interval(bad)
+
+        with mock.patch.dict(os.environ, {"RECOVERY_WATCH_SECONDS": "bad"}), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+            self.assertEqual(hc._recovery_watch_config(), (0.0, 60.0))
+        with mock.patch.dict(os.environ, {"RECOVERY_WATCH_SECONDS": "180", "RECOVERY_WATCH_INTERVAL": "1"}), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+            self.assertEqual(hc._recovery_watch_config(), (180.0, 60.0))
+
+    def test_all_up_does_not_watch(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "450", "RECOVERY_WATCH_INTERVAL": "60"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        sleep.assert_not_called()
+        tg.assert_not_called()
+
+    def test_recovers_during_watch_sends_alert_and_report(self):
+        # 1st (initial) -> 503, 2nd (watch round 1) -> 503, 3rd (watch round 2) -> 200
+        Handler.fail_counts = {"/rec1": 2}
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
+            {"name": "ok", "url": self.base + "/ok"},
+            {"name": "flaky", "url": self.base + "/rec1"},
+        ]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "450", "RECOVERY_WATCH_INTERVAL": "60",
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "all"}
+        reports = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, \
+                mock.patch.object(hc, "send_report", side_effect=lambda u, h, p: reports.append(p)), \
+                mock.patch("sys.stdout"):
+            state_path = os.path.join(d, "s.json")
+            self.assertEqual(hc.main(["--state", state_path]), 0)
+            with open(state_path) as f:
+                saved = json.load(f)
+
+        self.assertEqual(sleep.call_count, 2)
+        msgs = [c.args[2] for c in tg.call_args_list]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("서비스 체크 비정상 감지", msgs[0])
+        self.assertIn("서비스 체크 정상 복구", msgs[1])
+
+        # Initial report has both targets; recovery report has only the recovered target.
+        self.assertEqual(len(reports), 2)
+        self.assertEqual([r["name"] for r in reports[0]["results"]], ["ok", "flaky"])
+        self.assertEqual(reports[0]["results"][1]["event"], "down")
+        self.assertEqual([r["name"] for r in reports[1]["results"]], ["flaky"])
+        self.assertTrue(reports[1]["results"][0]["ok"])
+        self.assertEqual(reports[1]["results"][0]["event"], "recovered")
+        self.assertEqual(reports[1]["results"][0]["state"], "up")
+
+        for s in saved["targets"].values():
+            self.assertEqual(s["status"], "up")
+            self.assertEqual(s["fail_count"], 0)
+
+    def test_already_down_target_recovers_during_watch(self):
+        Handler.fail_counts = {"/rec2": 1}  # initial fails, watch round 1 recovers
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "svc", "url": self.base + "/rec2"}]})
+        t = hc.load_targets(cfg, "123:abc")[0]
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "300", "RECOVERY_WATCH_INTERVAL": "60"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            state_path = os.path.join(d, "s.json")
+            hc.save_state(state_path, {"version": 1, "targets": {
+                t.key: {"status": "down", "fail_count": 2, "down_since": 1_700_000_000, "last_alert": 1_700_000_000}
+            }})
+            self.assertEqual(hc.main(["--state", state_path]), 0)
+            with open(state_path) as f:
+                saved = json.load(f)
+
+        self.assertEqual(sleep.call_count, 1)
+        msgs = [c.args[2] for c in tg.call_args_list]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("서비스 체크 정상 복구", msgs[0])
+        self.assertEqual(saved["targets"][t.key]["status"], "up")
+
+    def test_stays_down_stops_at_budget_without_inflating_fail_count(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        t = hc.load_targets(cfg, "123:abc")[0]
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "180", "RECOVERY_WATCH_INTERVAL": "60",
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "all"}
+        reports = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, \
+                mock.patch.object(hc, "send_report", side_effect=lambda u, h, p: reports.append(p)), \
+                mock.patch("sys.stdout"):
+            state_path = os.path.join(d, "s.json")
+            self.assertEqual(hc.main(["--state", state_path, "--fail-on-down"]), 3)
+            with open(state_path) as f:
+                saved = json.load(f)
+
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(tg.call_count, 1)       # only initial down alert
+        self.assertEqual(len(reports), 1)        # only initial report, no spam during watch
+        self.assertEqual(saved["targets"][t.key]["status"], "down")
+        self.assertEqual(saved["targets"][t.key]["fail_count"], 1)
+
+    def test_alert_after_pending_target_is_not_watched(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "bad", "url": self.base + "/fail", "alert_after": 2}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "450", "RECOVERY_WATCH_INTERVAL": "60"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        sleep.assert_not_called()
+        tg.assert_not_called()
+
+    def test_partial_recovery_watches_remaining_target(self):
+        # a recovers on round 1; b recovers on round 2
+        Handler.fail_counts = {"/ra": 1, "/rb": 2}
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
+            {"name": "a", "url": self.base + "/ra"},
+            {"name": "b", "url": self.base + "/rb"},
+        ]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "300", "RECOVERY_WATCH_INTERVAL": "60"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        self.assertEqual(sleep.call_count, 2)
+        msgs = [c.args[2] for c in tg.call_args_list]
+        self.assertEqual(len(msgs), 3)
+        self.assertIn("비정상 감지! (2건)", msgs[0])
+        self.assertIn("/ra", msgs[1])
+        self.assertNotIn("/rb", msgs[1])
+        self.assertIn("/rb", msgs[2])
+
+    def test_recovery_telegram_failure_retries_next_round(self):
+        Handler.fail_counts = {"/rec3": 1}
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "svc", "url": self.base + "/rec3"}]})
+        t = hc.load_targets(cfg, "123:abc")[0]
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "300", "RECOVERY_WATCH_INTERVAL": "60"}
+        # 1st call (down): ok, 2nd call (recovery round 1): fails, 3rd call (recovery round 2): ok
+        calls = [None, RuntimeError("tg timeout"), None]
+
+        def fake_tg(*args, **kwargs):
+            res = calls.pop(0)
+            if isinstance(res, Exception):
+                raise res
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep") as sleep, \
+                mock.patch.object(hc, "send_telegram", side_effect=fake_tg) as tg, \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            state_path = os.path.join(d, "s.json")
+            self.assertEqual(hc.main(["--state", state_path]), 0)
+            with open(state_path) as f:
+                saved = json.load(f)
+
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(tg.call_count, 3)
+        self.assertEqual(saved["targets"][t.key]["status"], "up")
+
+    def test_error_report_mode_skips_recovery_report(self):
+        Handler.fail_counts = {"/rec4": 1}
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0},
+                          "targets": [{"name": "svc", "url": self.base + "/rec4"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "RECOVERY_WATCH_SECONDS": "300", "RECOVERY_WATCH_INTERVAL": "60",
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "error"}
+        reports = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc.time, "sleep"), \
+                mock.patch.object(hc, "send_telegram") as tg, \
+                mock.patch.object(hc, "send_report", side_effect=lambda u, h, p: reports.append(p)), \
+                mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        self.assertEqual(tg.call_count, 2)   # down + recovered
+        self.assertEqual(len(reports), 1)    # only the initial error report
+
 
 if __name__ == "__main__":
     unittest.main()

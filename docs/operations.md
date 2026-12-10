@@ -5,8 +5,8 @@
 GitHub Actions 스케줄(`schedule`)은 실행이 수십 분씩 밀리거나 건너뛰고, 공개 저장소에서 60일간 활동이 없으면 자동으로 꺼집니다. 그래서 워크플로에는 `schedule`(cron)이 없고, **[cron-job.org](cron-job-org.md)가 10분마다 GitHub API로 워크플로를 실행**합니다.
 
 - 외부 호출(`workflow_dispatch`)은 보통 수 초 안에 시작되고, 60일 자동 중지 대상도 아닙니다.
-- 주기를 바꾸려면 cron-job.org 작업의 Execution schedule만 바꾸면 됩니다. `reminder_minutes`는 주기의 배수로 맞추세요.
-- 10분 주기에선 **장애 감지까지 최대 약 10분**이 걸립니다.
+- 주기를 바꾸려면 cron-job.org 작업의 Execution schedule만 바꾸면 됩니다. `reminder_minutes`는 주기의 배수로 맞추고, 주기를 10분보다 짧게 줄였다면 `RECOVERY_WATCH_SECONDS`도 그보다 여유 있게 줄이거나 `off`로 두세요.
+- 10분 주기에선 **장애 감지까지 최대 약 10분**, 장애 중인 대상의 **복구 안내는 약 1분 이내**(적응형 복구 추적 기본 활성)가 걸립니다.
 - cron-job.org에 저장한 GitHub 토큰은 만료일이 있습니다. 만료 전에 새로 발급해 cron-job.org의 `Authorization` 헤더를 바꿔 주세요.
 
 ## 비용 (Actions 사용 시간)

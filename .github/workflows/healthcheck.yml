@@ -31,7 +31,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -74,6 +74,11 @@ jobs:
           # Empty uses the defaults (weekdays 22-8, Sat/Sun 22-10); "off" disables.
           QUIET_HOURS: ${{ vars.QUIET_HOURS }}
           QUIET_HOURS_WEEKEND: ${{ vars.QUIET_HOURS_WEEKEND }}
+          # Adaptive recovery watch: when any target is down, keep polling down
+          # targets every RECOVERY_WATCH_INTERVAL seconds up to RECOVERY_WATCH_SECONDS
+          # from run start so recovery alerts arrive within ~1 minute. Set to 0/off to disable.
+          RECOVERY_WATCH_SECONDS: ${{ vars.RECOVERY_WATCH_SECONDS || '450' }}
+          RECOVERY_WATCH_INTERVAL: ${{ vars.RECOVERY_WATCH_INTERVAL || '60' }}
           # The summary goes out only at SUMMARY_HOURS (once per slot), whoever
           # triggered the run, unless the send_summary input forces it.
           SUMMARY_FLAG: ${{ inputs.send_summary && '--summary' || '' }}

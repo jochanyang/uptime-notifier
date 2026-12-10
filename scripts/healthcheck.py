@@ -562,6 +562,15 @@ def recheck(r: Result, user_agent: str) -> Result:
     return again
 
 
+def check_recovery(t: Target, user_agent: str) -> Result:
+    """Single probe used during recovery watch so down targets don't stall the loop."""
+    r = check_once(t, user_agent)
+    r.attempts = 1
+    if r.rate_limited and t.treat_429_as == "up":
+        r.ok = True
+    return r
+
+
 def needs_confirmation(r: Result, state: dict[str, Any]) -> bool:
     """True if this failure would send a new "down" alert in this run."""
     if r.ok or r.target.confirm_delay <= 0:
@@ -1325,7 +1334,64 @@ def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], time
     raise RuntimeError(f"report API failed: {last_err}")
 
 
+# --------------------------------------------------------------------------
+# Adaptive recovery watch (poll down targets more frequently until recovered)
+# --------------------------------------------------------------------------
+
+DEFAULT_RECOVERY_WATCH_SECONDS = 0
+DEFAULT_RECOVERY_WATCH_INTERVAL = 60
+MIN_RECOVERY_WATCH_INTERVAL = 5
+
+
+def parse_watch_seconds(raw: str | None) -> float:
+    """'450' -> 450.0. Empty/None/0/'off'/'none' disables recovery watch (returns 0.0)."""
+    if raw is None or not raw.strip():
+        return float(DEFAULT_RECOVERY_WATCH_SECONDS)
+    s = raw.strip().lower()
+    if s in ("off", "none", "-"):
+        return 0.0
+    try:
+        val = float(s)
+    except ValueError:
+        raise ConfigError(f"RECOVERY_WATCH_SECONDS is invalid: {raw!r} (use seconds >= 0, or off)") from None
+    if val < 0:
+        raise ConfigError(f"RECOVERY_WATCH_SECONDS must be >= 0: {raw!r}")
+    return val
+
+
+def parse_watch_interval(raw: str | None) -> float:
+    """'60' -> 60.0. Empty/None uses default (60s)."""
+    if raw is None or not raw.strip():
+        return float(DEFAULT_RECOVERY_WATCH_INTERVAL)
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        raise ConfigError(
+            f"RECOVERY_WATCH_INTERVAL is invalid: {raw!r} (use seconds >= {MIN_RECOVERY_WATCH_INTERVAL})"
+        ) from None
+    if val < MIN_RECOVERY_WATCH_INTERVAL:
+        raise ConfigError(f"RECOVERY_WATCH_INTERVAL must be >= {MIN_RECOVERY_WATCH_INTERVAL}: {raw!r}")
+    return val
+
+
+def _recovery_watch_config() -> tuple[float, float]:
+    try:
+        watch_seconds = parse_watch_seconds(os.environ.get("RECOVERY_WATCH_SECONDS"))
+    except ConfigError as exc:
+        warn(f"{exc}; recovery watch disabled")
+        return 0.0, float(DEFAULT_RECOVERY_WATCH_INTERVAL)
+    if watch_seconds <= 0:
+        return 0.0, float(DEFAULT_RECOVERY_WATCH_INTERVAL)
+    try:
+        watch_interval = parse_watch_interval(os.environ.get("RECOVERY_WATCH_INTERVAL"))
+    except ConfigError as exc:
+        warn(f"{exc}; using {DEFAULT_RECOVERY_WATCH_INTERVAL}s")
+        watch_interval = float(DEFAULT_RECOVERY_WATCH_INTERVAL)
+    return watch_seconds, watch_interval
+
+
 def main(argv: list[str] | None = None) -> int:
+    run_start = time.monotonic()
     p = argparse.ArgumentParser(description="Health check targets and alert via Telegram.")
     p.add_argument("--config", help="read targets from this JSON file instead of $TARGETS_JSON")
     p.add_argument("--state", default=os.environ.get("STATE_FILE", ".state/state.json"),
@@ -1436,26 +1502,36 @@ def main(argv: list[str] | None = None) -> int:
         log("Status summary: " + ("forced (--summary)" if args.summary else f"scheduled ({summary_slot}h)"))
 
     report_url = os.environ.get("REPORT_URL", "").strip()
+    report_mode = (os.environ.get("REPORT_MODE") or DEFAULT_REPORT_MODE).strip().lower()
     if report_url:
         REDACT.add_url(report_url)
-        mode = (os.environ.get("REPORT_MODE") or DEFAULT_REPORT_MODE).strip().lower()
-        if mode not in REPORT_MODES:
-            warn(f"unknown REPORT_MODE '{mode}', using {DEFAULT_REPORT_MODE}")
-            mode = DEFAULT_REPORT_MODE
-        if should_report(mode, results):
-            payload = build_report(results, events, state, now, run_url, runner_info(),
-                                   errors_only=(mode == "error"))
-            if args.dry_run:
-                print("----- report payload (dry-run) -----")
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
-            else:
-                try:
-                    headers = parse_report_headers(os.environ.get("REPORT_HEADERS", ""))
-                    send_report(report_url, headers, payload)
-                    log(f"Report sent ({mode}).")
-                except Exception as exc:
-                    # Telegram is the primary channel: a report failure only warns.
-                    warn(str(exc))
+        if report_mode not in REPORT_MODES:
+            warn(f"unknown REPORT_MODE '{report_mode}', using {DEFAULT_REPORT_MODE}")
+            report_mode = DEFAULT_REPORT_MODE
+
+    cached_runner: dict[str, Any] | None = None
+
+    def emit_report(rep_results: list[Result], rep_events: list[Event], rep_now: float) -> None:
+        nonlocal cached_runner
+        if not report_url or not should_report(report_mode, rep_results):
+            return
+        if cached_runner is None:
+            cached_runner = runner_info()
+        payload = build_report(rep_results, rep_events, state, rep_now, run_url, cached_runner,
+                               errors_only=(report_mode == "error"))
+        if args.dry_run:
+            print("----- report payload (dry-run) -----")
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        try:
+            headers = parse_report_headers(os.environ.get("REPORT_HEADERS", ""))
+            send_report(report_url, headers, payload)
+            log(f"Report sent ({report_mode}).")
+        except Exception as exc:
+            # Telegram is the primary channel: a report failure only warns.
+            warn(str(exc))
+
+    emit_report(results, events, now)
 
     sent_ok = deliver(messages)
     if not sent_ok:
@@ -1467,9 +1543,72 @@ def main(argv: list[str] | None = None) -> int:
     if summary_slot:
         mark_summary_sent(state, summary_slot)
     save_state(args.state, state)
-    write_summary(results, events)
+
+    all_events = list(events)
+    watch_seconds, watch_interval = _recovery_watch_config()
+    down_indices = [i for i, t in enumerate(targets)
+                    if (state["targets"].get(t.key) or {}).get("status") == "down"]
+    if watch_seconds > 0 and down_indices:
+        deadline = run_start + watch_seconds
+        max_rounds = max(1, int(watch_seconds // watch_interval))
+        log(f"Watching {len(down_indices)} down target(s) for recovery every {watch_interval:g}s "
+            f"(budget {watch_seconds:g}s)...")
+        for round_num in range(1, max_rounds + 1):
+            remaining = deadline - time.monotonic()
+            if remaining < watch_interval * 0.5:
+                break
+            time.sleep(min(watch_interval, remaining))
+            with ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(down_indices)))) as pool:
+                watched_results = list(pool.map(lambda idx: check_recovery(targets[idx], ua), down_indices))
+            watch_now = time.time()
+            recovered: list[tuple[int, Result]] = []
+            still_down: list[int] = []
+            for idx, r in zip(down_indices, watched_results):
+                if r.ok:
+                    recovered.append((idx, r))
+                else:
+                    still_down.append(idx)
+            if recovered:
+                prev_states = {
+                    targets[idx].key: dict(state["targets"][targets[idx].key])
+                    for idx, _ in recovered
+                }
+                rec_events: list[Event] = []
+                rec_results: list[Result] = []
+                for idx, r in recovered:
+                    t = targets[idx]
+                    s = state["targets"][t.key]
+                    rec_events.append(Event("recovered", r, s.get("down_since")))
+                    s.update(status="up", fail_count=0, last_check=int(watch_now))
+                    s.pop("down_since", None)
+                    s.pop("last_alert", None)
+                    s.pop("first_fail", None)
+                    rec_results.append(r)
+                    if r.rate_limited:
+                        log(f"  [RECOVERED] {t.name}: HTTP 429 rate limited, counted as up")
+                    else:
+                        log(f"  [RECOVERED] {t.name}: HTTP {r.status} in {r.elapsed_ms}ms")
+                rec_messages = build_messages(rec_events, watch_now, run_url)
+                if deliver(rec_messages):
+                    for idx, r in recovered:
+                        results[idx] = r
+                    all_events.extend(rec_events)
+                    save_state(args.state, state)
+                    emit_report(rec_results, rec_events, watch_now)
+                    down_indices = still_down
+                else:
+                    for k, v in prev_states.items():
+                        state["targets"][k] = v
+                    warn("recovery alert could not be delivered; keeping target(s) in watch list")
+            else:
+                log(f"Watch round {round_num}: {len(down_indices)} target(s) still down.")
+            if not down_indices:
+                log("All watched targets recovered.")
+                break
+
+    write_summary(results, all_events)
     down = sum(1 for r in results if not r.ok)
-    log(f"Done: {len(results) - down} up, {down} down, {len(events)} alert(s).")
+    log(f"Done: {len(results) - down} up, {down} down, {len(all_events)} alert(s).")
     if args.fail_on_down and down:
         return 3
     return 0
