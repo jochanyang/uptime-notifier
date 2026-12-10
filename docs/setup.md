@@ -68,7 +68,7 @@ python3 scripts/healthcheck.py --config targets.json --dry-run --summary
 | `TELEGRAM_CHAT_ID` | ✅ | 알림 받을 채팅 ID |
 | `TARGETS_JSON` | ✅ | 1단계 JSON (한 줄로 압축) |
 | `TELEGRAM_THREAD_ID` | | 포럼(토픽) 그룹에서 특정 토픽으로 받을 때 그 토픽 ID |
-| `REPORT_URL` | | 매 실행의 성공/실패 기록을 보낼 API 주소 → [결과 리포트 API](configuration.md#결과-리포트-api) |
+| `REPORT_URL` | | 체크 결과 기록을 보낼 API 주소 (기본 실패 대상만, `REPORT_MODE=all` 시 전체) → [결과 리포트 API](configuration.md#결과-리포트-api) |
 | `REPORT_HEADERS` | | 리포트 API에 붙일 헤더 JSON. 예: `{"Authorization":"Bearer xxx"}` |
 | `HEARTBEAT_URL` | | 모니터 자체 감시용 핑 주소 → [하트비트](operations.md#모니터-자체를-감시하기-하트비트) |
 
@@ -100,7 +100,7 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 | `SUMMARY_HOURS` | `9,17` | 매일 전체 상태 요약을 보낼 시각. 예: `9`, `8,12,18`. 끄려면 `off` → [정상 상태 요약](configuration.md#정상-상태-요약) |
 | `QUIET_HOURS` | `22-8` | 평일(월~금) 무음 시간대. 이 시간엔 소리 없이 전송. 끄려면 `off` → [무음 시간대](configuration.md#무음-시간대-야간주말-아침) |
 | `QUIET_HOURS_WEEKEND` | `22-10` | 토·일 무음 시간대 (아침 10시까지 무음) |
-| `REPORT_MODE` | `always` | 리포트 API로 보낼 때: `always`, `on_failure`, `on_change` |
+| `REPORT_MODE` | `error` | 리포트 API 전송 범위: `error`(기본, 실패 대상만), `all`(성공·실패 전체). (`always`, `on_failure`, `on_change`도 지원) |
 
 ## 4. Actions 권한·보안 설정 확인
 

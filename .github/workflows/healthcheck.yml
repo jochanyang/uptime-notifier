@@ -67,7 +67,7 @@ jobs:
           HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
           REPORT_URL: ${{ secrets.REPORT_URL }}
           REPORT_HEADERS: ${{ secrets.REPORT_HEADERS }}
-          REPORT_MODE: ${{ vars.REPORT_MODE || 'always' }}
+          REPORT_MODE: ${{ vars.REPORT_MODE || 'error' }}
           ALERT_TIMEZONE: ${{ vars.ALERT_TIMEZONE || 'Asia/Seoul' }}
           # Hours (in ALERT_TIMEZONE) for the daily "all targets" summary; "off" disables.
           SUMMARY_HOURS: ${{ vars.SUMMARY_HOURS || '9,17' }}

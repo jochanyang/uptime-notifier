@@ -1193,16 +1193,19 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
 # Result report to an external API
 # --------------------------------------------------------------------------
 
-REPORT_MODES = ("always", "on_failure", "on_change")
+DEFAULT_REPORT_MODE = "error"
+REPORT_MODES = ("error", "all", "always", "on_failure", "on_change")
 
 
 def should_report(mode: str, results: list[Result], events: list[Event]) -> bool:
+    if mode == "error":
+        return any(not r.ok for r in results)
     if mode == "on_change":
         return bool(events)
     if mode == "on_failure":
         # any failed target, plus the run where things recover
         return any(not r.ok for r in results) or any(e.kind == "recovered" for e in events)
-    return True  # always (default): every run is recorded
+    return True  # all / always: every run is recorded
 
 
 AZURE_IMDS_LOCATION = ("http://169.254.169.254/metadata/instance/compute/location"
@@ -1240,10 +1243,12 @@ def azure_region(timeout: float = 2) -> str | None:
 
 
 def build_report(results: list[Result], events: list[Event], state: dict[str, Any],
-                 now: float, run_url: str | None, runner: dict[str, Any] | None = None) -> dict[str, Any]:
+                 now: float, run_url: str | None, runner: dict[str, Any] | None = None,
+                 errors_only: bool = False) -> dict[str, Any]:
     event_by_key = {e.result.target.key: e.kind for e in events}
+    included = [r for r in results if not r.ok] if errors_only else results
     items = []
-    for r in results:
+    for r in included:
         t = r.target
         s = state["targets"].get(t.key, {})
         items.append({
@@ -1451,12 +1456,13 @@ def main(argv: list[str] | None = None) -> int:
     report_url = os.environ.get("REPORT_URL", "").strip()
     if report_url:
         REDACT.add_url(report_url)
-        mode = (os.environ.get("REPORT_MODE") or "always").strip().lower()
+        mode = (os.environ.get("REPORT_MODE") or DEFAULT_REPORT_MODE).strip().lower()
         if mode not in REPORT_MODES:
-            warn(f"unknown REPORT_MODE '{mode}', using always")
-            mode = "always"
+            warn(f"unknown REPORT_MODE '{mode}', using {DEFAULT_REPORT_MODE}")
+            mode = DEFAULT_REPORT_MODE
         if should_report(mode, results, events):
-            payload = build_report(results, events, state, now, run_url, runner_info())
+            payload = build_report(results, events, state, now, run_url, runner_info(),
+                                   errors_only=(mode == "error"))
             if args.dry_run:
                 print("----- report payload (dry-run) -----")
                 print(json.dumps(payload, ensure_ascii=False, indent=2))

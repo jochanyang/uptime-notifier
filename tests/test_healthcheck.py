@@ -519,9 +519,14 @@ class ReportTests(Base):
     def test_should_report(self):
         results = self._results()
         all_ok = [results[0]]
+        self.assertTrue(hc.should_report("error", results, []))
+        self.assertFalse(hc.should_report("error", all_ok, []))
+        recovered = [hc.Event("recovered", results[0], 0)]
+        self.assertFalse(hc.should_report("error", all_ok, recovered))
+        self.assertTrue(hc.should_report("all", all_ok, []))
+        self.assertTrue(hc.should_report("all", results, []))
         self.assertTrue(hc.should_report("on_failure", results, []))
         self.assertFalse(hc.should_report("on_failure", all_ok, []))
-        recovered = [hc.Event("recovered", results[0], 0)]
         self.assertTrue(hc.should_report("on_failure", all_ok, recovered))
         self.assertTrue(hc.should_report("always", all_ok, []))
         self.assertTrue(hc.should_report("always", results, []))
@@ -606,19 +611,32 @@ class ReportTests(Base):
         with mock.patch("urllib.request.build_opener", return_value=opener):
             self.assertIsNone(hc.azure_region())
 
-    def test_main_reports_successful_run_by_default(self):
+    def test_main_skips_report_when_all_ok_by_default(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
                "REPORT_URL": self.base + "/report"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_report") as rpt, \
                 mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
             os.environ.pop("REPORT_MODE", None)
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
             tg.assert_not_called()
-        self.assertEqual(Handler.last_request["path"], "/report")
-        self.assertEqual(json.loads(Handler.last_request["body"])["summary"], {"total": 1, "up": 1, "down": 0})
+            rpt.assert_not_called()
 
-    def test_main_sends_report_on_failure(self):
+    def test_main_reports_all_when_mode_is_all(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "all"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+            tg.assert_not_called()
+        self.assertEqual(Handler.last_request["path"], "/report")
+        body = json.loads(Handler.last_request["body"])
+        self.assertEqual(body["summary"], {"total": 1, "up": 1, "down": 0})
+        self.assertEqual([r["name"] for r in body["results"]], ["ok"])
+
+    def test_main_sends_only_errors_by_default(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
             {"name": "ok", "url": self.base + "/ok"},
             {"name": "bad", "url": self.base + "/fail"},
@@ -627,12 +645,14 @@ class ReportTests(Base):
                "REPORT_URL": self.base + "/report", "REPORT_HEADERS": '{"Authorization": "Bearer rpt-token"}'}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
                 mock.patch.object(hc, "send_telegram"), mock.patch("sys.stdout"):
+            os.environ.pop("REPORT_MODE", None)
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
         req = Handler.last_request
         self.assertEqual((req["method"], req["path"]), ("POST", "/report"))
         self.assertEqual(req["headers"]["Authorization"], "Bearer rpt-token")
         body = json.loads(req["body"])
-        self.assertEqual(body["summary"]["down"], 1)
+        self.assertEqual(body["summary"], {"total": 2, "up": 1, "down": 1})
+        self.assertEqual([r["name"] for r in body["results"]], ["bad"])
 
     def test_report_failure_does_not_block_alerts(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})

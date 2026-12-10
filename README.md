@@ -18,7 +18,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **텔레그램 테스트 메시지** (`send_test_message`)
 - **정상 상태 요약**: 매일 09시·17시(설정 가능)에 하루 한 번씩 "이상 없음" 요약 전송. 실행 방식(cron-job.org, 수동)과 관계없이 같은 규칙
 - **무음 시간대**: 평일 22~08시, 토·일 22~10시엔 소리 없이 전송 (`QUIET_HOURS`, `QUIET_HOURS_WEEKEND`로 변경)
-- **결과 기록 API**: 매 실행마다 모든 대상의 성공/실패 기록을 지정한 API로 JSON POST (`REPORT_URL`)
+- **결과 기록 API**: 체크 결과를 지정한 API로 JSON POST (`REPORT_URL`, 기본 `REPORT_MODE=error`로 실패 대상만 전송, `all` 설정 시 매 실행 전체 전송)
 - 선택: 모니터 자체가 멈췄는지 감시하는 하트비트(`HEARTBEAT_URL`)
 - 의존성 없음 (Python 표준 라이브러리만 사용)
 
@@ -35,7 +35,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `TELEGRAM_CHAT_ID` | ✅ | 알림 받을 채팅 ID |
    | `TARGETS_JSON` | ✅ | 체크 대상 JSON |
    | `TELEGRAM_THREAD_ID` | | 포럼(토픽) 그룹의 토픽 ID |
-   | `REPORT_URL` | | 매 실행의 성공/실패 기록을 받을 API 주소 → [리포트 API](docs/configuration.md#결과-리포트-api) |
+   | `REPORT_URL` | | 체크 결과 기록을 받을 API 주소 (기본 실패 대상만, `REPORT_MODE=all` 시 전체) → [리포트 API](docs/configuration.md#결과-리포트-api) |
    | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
    | `HEARTBEAT_URL` | | 하트비트 핑 URL (예: healthchecks.io) |
 
@@ -43,7 +43,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 5. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
 6. 이후엔 10분마다 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
 
-선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `QUIET_HOURS`(평일 무음, 기본 `22-8`), `QUIET_HOURS_WEEKEND`(주말 무음, 기본 `22-10`), `REPORT_MODE`(기본 `always`).
+선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `QUIET_HOURS`(평일 무음, 기본 `22-8`), `QUIET_HOURS_WEEKEND`(주말 무음, 기본 `22-10`), `REPORT_MODE`(기본 `error`, 전체 전송은 `all`).
 
 ## 문서
 
