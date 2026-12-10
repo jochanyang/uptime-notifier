@@ -27,6 +27,7 @@ import socket
 import ssl
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -871,20 +872,19 @@ def fmt_duration(seconds: float) -> str:
 
 def _target_label(t: Target) -> str:
     # Full URL goes only to the private Telegram chat, never to the Actions log.
-    if t.show_url:
-        return f"URL: {html.escape(t.full_url())}"
-    return f"대상: {html.escape(t.name)}"
+    # Plain text: escaping happens when the table is rendered.
+    return t.full_url() if t.show_url else t.name
 
 
 def _status_text(r: Result) -> str:
     if r.status is not None:
-        text = f"http code : {r.status}"
+        text = f"HTTP {r.status}"
         if r.ok and r.rate_limited:
             text += " (rate limited)"
         elif not r.ok and r.error and not r.error.startswith("unexpected status") and not r.rate_limited:
-            text += f" ({html.escape(r.error)})"  # e.g. body check or slow response
+            text += f" ({r.error})"  # e.g. body check or slow response
         return text
-    return f"오류 : {html.escape(r.error or 'unknown')}"
+    return f"오류: {r.error or 'unknown'}"
 
 
 def _failure_text(r: Result) -> str:
@@ -905,11 +905,11 @@ def _failure_text(r: Result) -> str:
         seen = FAILURE_KINDS.get(r.kind, r.kind)
     else:
         seen = r.error or "unknown"
-    return f"{html.escape(r.cause)} · {html.escape(seen)}"
+    return f"{r.cause} · {seen}"
 
 
 def _entry_text(e: Event, now: float) -> str:
-    """Status line of an alert entry: short failure line, or http code when up."""
+    """Result cell of an alert row: short failure line, or http code when up."""
     body = _status_text(e.result) if e.result.ok else _failure_text(e.result)
     return body + _duration_suffix(e, now)
 
@@ -926,39 +926,76 @@ def _duration_suffix(ev: Event, now: float) -> str:
 
 # Order in which kinds appear, with (single-kind title, time label, mixed-section title).
 _KINDS = {
-    "down": ("💀 헬스체크 비정상 감지!", "발생 시각", "💀 비정상"),
-    "still_down": ("⚠️ 헬스체크 비정상 지속!", "확인 시각", "⚠️ 비정상 지속"),
-    "recovered": ("✅ 헬스체크 정상 복구!", "복구 시각", "✅ 복구"),
+    "down": ("💀 서비스 체크 비정상 감지!", "발생 시각", "💀 비정상"),
+    "still_down": ("⚠️ 서비스 체크 비정상 지속!", "확인 시각", "⚠️ 비정상 지속"),
+    "recovered": ("✅ 서비스 체크 정상 복구!", "복구 시각", "✅ 복구"),
 }
 
+_ALERT_COLUMNS = ("No", "대상", "결과")
+_SUMMARY_COLUMNS = ("No", "상태", "대상", "결과")
 
-def _pack(header: str, entries: list[tuple[str | None, str]], limit: int) -> list[str]:
-    """Join entries under a header, splitting into several messages if needed.
 
-    entries are (section title or None, item text). A new section starts after a
-    blank line; items of the same section follow on consecutive lines. A
-    continuation message repeats the header with "(계속)" and the section title.
+def _text_width(s: str) -> int:
+    """Columns a string takes in a monospace font (Korean/CJK count as two)."""
+    w = 0
+    for ch in s:
+        if unicodedata.combining(ch) or ch in "‍︎️":
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _render_table(columns: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
+    """Monospace table inside <pre>. Every column but the last is padded, so
+    the free-length result text (with emoji) goes last and cannot skew it."""
+    widths = [max(_text_width(c) for c in col) for col in zip(columns, *rows)]
+
+    def line(cells: tuple[str, ...]) -> str:
+        parts = [c + " " * (widths[i] - _text_width(c)) for i, c in enumerate(cells[:-1])]
+        return " | ".join(parts + [cells[-1]]).rstrip()
+
+    sep = "-+-".join("-" * w for w in widths)
+    body = "\n".join([line(columns), sep] + [line(r) for r in rows])
+    return f"<pre>{html.escape(body, quote=False)}</pre>"
+
+
+def _render(header: str, columns: tuple[str, ...],
+            sections: list[tuple[str | None, list[tuple[str, ...]]]]) -> str:
+    out = header
+    for title, rows in sections:
+        out += "\n\n" + (f"{title}\n" if title else "") + _render_table(columns, rows)
+    return out
+
+
+def _pack(header: str, columns: tuple[str, ...],
+          entries: list[tuple[str | None, tuple[str, ...]]], limit: int) -> list[str]:
+    """Put rows into tables under a header, splitting into several messages if needed.
+
+    entries are (section title or None, row cells). Each section gets its own
+    table. A continuation message repeats the header with "(계속)" and the
+    section title, and every message closes its own <pre>.
     """
-    start = object()
-
-    def piece_for(section: str | None, text: str, new_section: bool) -> str:
-        if new_section:
-            return "\n\n" + (f"{section}\n" if section else "") + text
-        return "\n" + text
-
     messages: list[str] = []
-    cur, cur_section, has_items = header, start, False
-    for section, text in entries:
-        piece = piece_for(section, text, section != cur_section)
-        if has_items and len(cur) + len(piece) > limit:
-            messages.append(cur)
-            cur, cur_section, has_items = header + " (계속)", start, False
-            piece = piece_for(section, text, True)
-        if len(cur) + len(piece) > limit:  # a single huge item: truncate it
-            piece = piece[: max(limit - len(cur) - 1, 0)] + "…"
-        cur += piece
-        cur_section, has_items = section, True
-    messages.append(cur)
+    head = header
+    sections: list[tuple[str | None, list[tuple[str, ...]]]] = []
+    for title, row in entries:
+        def added(r: tuple[str, ...]) -> list[tuple[str | None, list[tuple[str, ...]]]]:
+            if sections and sections[-1][0] == title:
+                return sections[:-1] + [(title, sections[-1][1] + [r])]
+            return sections + [(title, [r])]
+
+        if sections and len(_render(head, columns, added(row))) > limit:
+            messages.append(_render(head, columns, sections))
+            head, sections = header + " (계속)", []
+        # A single huge row: shorten its longest cell until it fits.
+        while len(_render(head, columns, added(row))) > limit:
+            i = max(range(len(row)), key=lambda k: len(row[k]))
+            over = len(_render(head, columns, added(row))) - limit
+            if len(row[i]) <= 1:
+                break
+            row = row[:i] + (row[i][: max(len(row[i]) - over - 1, 0)] + "…",) + row[i + 1:]
+        sections = added(row)
+    messages.append(_render(head, columns, sections))
     return messages
 
 
@@ -981,20 +1018,20 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
         else:
             when = now
         header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
-        entries = [
-            (None, f"{i}) {_target_label(e.result.target)}\n   {_entry_text(e, now)}")
+        entries: list[tuple[str | None, tuple[str, ...]]] = [
+            (None, (str(i), _target_label(e.result.target), _entry_text(e, now)))
             for i, e in enumerate(group, 1)
         ]
-        return _pack(header, entries, limit)
+        return _pack(header, _ALERT_COLUMNS, entries, limit)
 
-    header = f"📋 헬스체크 결과 ({fmt_time(now)})"
+    header = f"📋 서비스 체크 결과 ({fmt_time(now)})"
     entries = []
     for kind in kinds:
         group = by_kind[kind]
         section = f"{_KINDS[kind][2]} ({len(group)}건)"
-        for e in group:
-            entries.append((section, f"• {_target_label(e.result.target)}\n  {_entry_text(e, now)}"))
-    return _pack(header, entries, limit)
+        for i, e in enumerate(group, 1):
+            entries.append((section, (str(i), _target_label(e.result.target), _entry_text(e, now))))
+    return _pack(header, _ALERT_COLUMNS, entries, limit)
 
 
 # --------------------------------------------------------------------------
@@ -1044,20 +1081,21 @@ def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_L
     total = len(results)
     up = sum(1 for r in results if r.ok)
     if up == total:
-        title = f"✅ 헬스체크 정상 ({up}/{total})"
+        title = f"✅ 서비스 체크 정상 ({up}/{total})"
     else:
-        title = f"⚠️ 헬스체크 상태: 비정상 {total - up}건 ({up}/{total} 정상)"
+        title = f"⚠️ 서비스 체크 상태: 비정상 {total - up}건 ({up}/{total} 정상)"
     header = f"{title}\n• 확인 시각: {fmt_time(now)}"
-    entries = []
+    entries: list[tuple[str | None, tuple[str, ...]]] = []
     for i, r in enumerate(results, 1):
         if r.ok and not r.rate_limited:
-            status = f"http code : {r.status} · {r.elapsed_ms}ms"
+            result = f"HTTP {r.status} · {r.elapsed_ms}ms"
+        elif r.ok:
+            result = _status_text(r)
         else:
-            status = _status_text(r)
-        icon = "✅" if r.ok else "💀"
-        cause = f"\n   원인 : {html.escape(r.cause)}" if not r.ok and r.cause else ""
-        entries.append((None, f"{i}) {icon} {_target_label(r.target)}\n   {status}{cause}"))
-    return _pack(header, entries, limit)
+            result = _failure_text(r)
+        state = "정상" if r.ok else "비정상"
+        entries.append((None, (str(i), state, _target_label(r.target), result)))
+    return _pack(header, _SUMMARY_COLUMNS, entries, limit)
 
 
 # --------------------------------------------------------------------------

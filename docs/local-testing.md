@@ -58,9 +58,9 @@ TARGETS_JSON="$(cat targets.json)" python3 scripts/healthcheck.py --dry-run
 ]
 ```
 
-1. 실행 → 💀 헬스체크 비정상 감지!
+1. 실행 → 💀 서비스 체크 비정상 감지!
 2. 다시 실행 → 알림 없음 (이미 장애 상태)
-3. URL을 `https://httpbin.org/status/200`으로 바꾸면 `url`이 바뀌어 새 대상으로 취급되니, 대신 `expected_status`를 `[503]`으로 바꾸고 실행 → ✅ 헬스체크 정상 복구!
+3. URL을 `https://httpbin.org/status/200`으로 바꾸면 `url`이 바뀌어 새 대상으로 취급되니, 대신 `expected_status`를 `[503]`으로 바꾸고 실행 → ✅ 서비스 체크 정상 복구!
 
 ## 4. 옵션
 
