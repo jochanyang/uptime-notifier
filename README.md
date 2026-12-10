@@ -13,6 +13,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (실행마다 같은 알림이 쌓이지 않음)
   - N회 연속 실패 시에만 알림(`alert_after`), 장애 지속 시 주기적 재알림(`reminder_minutes`)
   - 복구 알림에 장애 지속 시간 표시
+  - **적응형 복구 추적**: 평소엔 10분 주기를 유지하고, 장애 중인 대상이 있을 때만 같은 실행 안에서 1분 간격(최대 7분 30초)으로 추적해 복구 즉시 알림 (`RECOVERY_WATCH_SECONDS`, `RECOVERY_WATCH_INTERVAL`)
 - **비공개 유지**: URL·호스트·헤더 값을 로그에서 마스킹, 상태 파일엔 해시만 저장
 - **외부 cron으로 정확한 10분 주기 실행**: [cron-job.org](https://cron-job.org)가 GitHub API(`workflow_dispatch`)를 호출 (GitHub 스케줄 지연 회피)
 - **텔레그램 테스트 메시지** (`send_test_message`)
@@ -46,6 +47,8 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `SUMMARY_HOURS` | `9,17` | 매일 상태 요약 시각 (`off`로 비활성화) |
    | `QUIET_HOURS` | `22-8` | 평일 무음 시간대 (`off`로 비활성화) |
    | `QUIET_HOURS_WEEKEND` | `22-10` | 주말 무음 시간대 |
+   | `RECOVERY_WATCH_SECONDS` | `450` | 장애 시 복구 추적 최대 시간(초, 실행 시작 기준). `0` 또는 `off`로 비활성화 |
+   | `RECOVERY_WATCH_INTERVAL` | `60` | 장애 시 복구 추적 체크 간격(초, 최소 `5`) |
 
 5. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 요약을 바로 받아 보려면 `send_summary`를 체크합니다.
 6. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
