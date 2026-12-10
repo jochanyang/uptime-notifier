@@ -64,7 +64,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
-          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
           REPORT_URL: ${{ secrets.REPORT_URL }}
           REPORT_HEADERS: ${{ secrets.REPORT_HEADERS }}
           REPORT_MODE: ${{ vars.REPORT_MODE || 'error' }}

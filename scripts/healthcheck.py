@@ -1194,18 +1194,13 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
 # --------------------------------------------------------------------------
 
 DEFAULT_REPORT_MODE = "error"
-REPORT_MODES = ("error", "all", "always", "on_failure", "on_change")
+REPORT_MODES = ("error", "all")
 
 
-def should_report(mode: str, results: list[Result], events: list[Event]) -> bool:
+def should_report(mode: str, results: list[Result]) -> bool:
     if mode == "error":
         return any(not r.ok for r in results)
-    if mode == "on_change":
-        return bool(events)
-    if mode == "on_failure":
-        # any failed target, plus the run where things recover
-        return any(not r.ok for r in results) or any(e.kind == "recovered" for e in events)
-    return True  # all / always: every run is recorded
+    return True  # all: every run is recorded
 
 
 AZURE_IMDS_LOCATION = ("http://169.254.169.254/metadata/instance/compute/location"
@@ -1330,18 +1325,6 @@ def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], time
     raise RuntimeError(f"report API failed: {last_err}")
 
 
-def ping_heartbeat(url: str) -> None:
-    """Optional dead man's switch (e.g. healthchecks.io): proves this monitor itself is running."""
-    if not url:
-        return
-    REDACT.add_url(url)
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=10):
-            pass
-    except Exception as exc:
-        warn(f"heartbeat ping failed: {type(exc).__name__}")
-
-
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Health check targets and alert via Telegram.")
     p.add_argument("--config", help="read targets from this JSON file instead of $TARGETS_JSON")
@@ -1440,7 +1423,6 @@ def main(argv: list[str] | None = None) -> int:
     events = apply_results(state, results, now)
     messages = build_messages(events, now, run_url)
 
-    summary_slot = None
     try:
         summary_hours = parse_summary_hours(os.environ.get("SUMMARY_HOURS"))
     except ConfigError as exc:
@@ -1460,7 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
         if mode not in REPORT_MODES:
             warn(f"unknown REPORT_MODE '{mode}', using {DEFAULT_REPORT_MODE}")
             mode = DEFAULT_REPORT_MODE
-        if should_report(mode, results, events):
+        if should_report(mode, results):
             payload = build_report(results, events, state, now, run_url, runner_info(),
                                    errors_only=(mode == "error"))
             if args.dry_run:
@@ -1488,8 +1470,6 @@ def main(argv: list[str] | None = None) -> int:
     write_summary(results, events)
     down = sum(1 for r in results if not r.ok)
     log(f"Done: {len(results) - down} up, {down} down, {len(events)} alert(s).")
-    if not args.dry_run:
-        ping_heartbeat(os.environ.get("HEARTBEAT_URL", "").strip())
     if args.fail_on_down and down:
         return 3
     return 0

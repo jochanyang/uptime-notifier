@@ -519,18 +519,10 @@ class ReportTests(Base):
     def test_should_report(self):
         results = self._results()
         all_ok = [results[0]]
-        self.assertTrue(hc.should_report("error", results, []))
-        self.assertFalse(hc.should_report("error", all_ok, []))
-        recovered = [hc.Event("recovered", results[0], 0)]
-        self.assertFalse(hc.should_report("error", all_ok, recovered))
-        self.assertTrue(hc.should_report("all", all_ok, []))
-        self.assertTrue(hc.should_report("all", results, []))
-        self.assertTrue(hc.should_report("on_failure", results, []))
-        self.assertFalse(hc.should_report("on_failure", all_ok, []))
-        self.assertTrue(hc.should_report("on_failure", all_ok, recovered))
-        self.assertTrue(hc.should_report("always", all_ok, []))
-        self.assertTrue(hc.should_report("always", results, []))
-        self.assertFalse(hc.should_report("on_change", results, []))
+        self.assertTrue(hc.should_report("error", results))
+        self.assertFalse(hc.should_report("error", all_ok))
+        self.assertTrue(hc.should_report("all", all_ok))
+        self.assertTrue(hc.should_report("all", results))
 
     def test_payload(self):
         results = self._results()

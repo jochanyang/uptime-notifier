@@ -19,7 +19,6 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **정상 상태 요약**: 매일 09시·17시(설정 가능)에 하루 한 번씩 "이상 없음" 요약 전송. 실행 방식(cron-job.org, 수동)과 관계없이 같은 규칙
 - **무음 시간대**: 평일 22~08시, 토·일 22~10시엔 소리 없이 전송 (`QUIET_HOURS`, `QUIET_HOURS_WEEKEND`로 변경)
 - **결과 기록 API**: 체크 결과를 지정한 API로 JSON POST (`REPORT_URL`, 기본 `REPORT_MODE=error`로 실패 대상만 전송, `all` 설정 시 매 실행 전체 전송)
-- 선택: 모니터 자체가 멈췄는지 감시하는 하트비트(`HEARTBEAT_URL`)
 - 의존성 없음 (Python 표준 라이브러리만 사용)
 
 ## 빠른 시작
@@ -37,7 +36,6 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `TELEGRAM_THREAD_ID` | | 포럼(토픽) 그룹의 토픽 ID |
    | `REPORT_URL` | | 체크 결과 기록을 받을 API 주소 (기본 실패 대상만, `REPORT_MODE=all` 시 전체) → [리포트 API](docs/configuration.md#결과-리포트-api) |
    | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
-   | `HEARTBEAT_URL` | | 하트비트 핑 URL (예: healthchecks.io) |
 
 4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 요약을 바로 받아 보려면 `send_summary`를 체크합니다.
 5. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
