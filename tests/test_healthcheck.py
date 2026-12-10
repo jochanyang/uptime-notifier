@@ -269,6 +269,10 @@ class SummaryTests(Base):
                     sent.append(slot)
             self.assertEqual(sent, ["2026-11-28 09"])
 
+    def test_response_time_in_seconds(self):
+        self.assertEqual([hc._secs(ms) for ms in (10, 182, 651, 1000, 1250, 9949, 9950, 20400)],
+                         ["0.1s", "0.2s", "0.7s", "1s", "1.2s", "9.9s", "10s", "20s"])
+
     def test_summary_message(self):
         a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
@@ -277,13 +281,13 @@ class SummaryTests(Base):
             bad = hc.build_summary([hc.Result(a, True, 200, 182, "", 1),
                                     hc.Result(b, False, None, 15000, "timeout after 15s", 3)], self.T9)
         self.assertEqual(ok, ["✅ 서비스 체크 정상 (2/2)\n• 확인 시각: 2026-11-28 09:07:00\n\n"
-                              '✅ <code>200 182ms</code> <a href="https://a.example/">a.example</a>\n'
-                              '✅ <code>429  10ms</code> <a href="https://b.example/">b.example</a> · rate limited'])
+                              '✅ <code>200 0.2s</code> <a href="https://a.example/">a.example</a>\n'
+                              '✅ <code>429 0.1s</code> <a href="https://b.example/">b.example</a> · rate limited'])
         # Failed targets come first, in bold, then a blank line and the healthy ones.
         self.assertEqual(bad, ["⚠️ 서비스 체크 상태: 비정상 1건 (1/2 정상)\n• 확인 시각: 2026-11-28 09:07:00\n\n"
-                               '<b>💀 <code>  -     -</code> <a href="https://b.example/">b.example</a>\n'
+                               '<b>💀 <code>  -    -</code> <a href="https://b.example/">b.example</a>\n'
                                "   timeout after 15s</b>\n\n"
-                               '✅ <code>200 182ms</code> <a href="https://a.example/">a.example</a>'])
+                               '✅ <code>200 0.2s</code> <a href="https://a.example/">a.example</a>'])
     def _run_main(self, d, extra_env, argv=()):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42", **extra_env}

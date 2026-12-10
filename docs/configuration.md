@@ -223,9 +223,9 @@ cron-job.org가 부른 실행이든 Actions 화면에서 누른 실행이든 똑
 ✅ 서비스 체크 정상 (3/3)
 • 확인 시각: 2026-11-28 09:07:12
 
-✅ 301  120ms www.example.com
-✅ 200  182ms api.example.com/health
-✅ 200 1052ms api.example.com/orders
+✅ 301 0.1s www.example.com
+✅ 200 0.2s api.example.com/health
+✅ 200 1.1s api.example.com/orders
 ```
 
 응답 시간도 함께 표시됩니다. 비정상인 대상이 섞여 있으면 제목이 바뀌고, **비정상 항목을 굵게 맨 위에** 모은 뒤 빈 줄 아래에 정상 항목을 둡니다.
@@ -234,11 +234,11 @@ cron-job.org가 부른 실행이든 Actions 화면에서 누른 실행이든 똑
 ⚠️ 서비스 체크 상태: 비정상 1건 (2/3 정상)
 • 확인 시각: 2026-11-28 09:07:12
 
-💀   -     - home.example.com/health
+💀   -    - home.example.com/health
    🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃
 
-✅ 301 120ms www.example.com
-✅ 200 182ms api.example.com/health
+✅ 301 0.1s www.example.com
+✅ 200 0.2s api.example.com/health
 ```
 
 같은 실행에서 상태가 바뀐 대상이 있으면 장애·복구 알림은 따로 먼저 갑니다.

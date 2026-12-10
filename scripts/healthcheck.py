@@ -905,6 +905,13 @@ def _failure_detail(r: Result) -> str:
     return html.escape(" · ".join(parts))
 
 
+def _secs(ms: int) -> str:
+    """Response time in seconds, short: 182 -> "0.2s", 1000 -> "1s", 12400 -> "12s"."""
+    if ms >= 9950:
+        return f"{round(ms / 1000)}s"
+    return f"{max(ms, 100) / 1000:.1f}".removesuffix(".0") + "s"
+
+
 def _row(r: Result, extra: str = "", detail: str = "", ms_width: int = 0) -> str:
     """One target: icon, monospace code (and response time), link, optional detail.
 
@@ -913,7 +920,7 @@ def _row(r: Result, extra: str = "", detail: str = "", ms_width: int = 0) -> str
     """
     code = f"{r.status:>3}" if r.status is not None else "  -"
     if ms_width:
-        ms = f"{r.elapsed_ms}ms" if r.ok else "-"
+        ms = _secs(r.elapsed_ms) if r.ok else "-"
         code += f" {ms:>{ms_width}}"
     text = f"{'✅' if r.ok else '💀'} <code>{code}</code> {_target_html(r.target)}{extra}"
     if detail:
@@ -1060,7 +1067,7 @@ def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_L
     else:
         title = f"⚠️ 서비스 체크 상태: 비정상 {total - up}건 ({up}/{total} 정상)"
     header = f"{title}\n• 확인 시각: {fmt_time(now)}"
-    ms_width = max([len(f"{r.elapsed_ms}ms") for r in results if r.ok] or [1])
+    ms_width = max([len(_secs(r.elapsed_ms)) for r in results if r.ok] or [1])
     entries = [("down", None, _row(r, detail=_failure_detail(r), ms_width=ms_width))
                for r in results if not r.ok]
     entries += [("up", None, _row(r, extra=" · rate limited" if r.rate_limited else "", ms_width=ms_width))
