@@ -121,9 +121,9 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 • 발생 시각: 2026-11-28 10:30:25
 
 1) URL: https://api.example.com/health
-   http code : 503
+   ⚙️ 서비스 일시 중단 · HTTP 503
 2) URL: https://www.example.com
-   오류 : timeout after 15s
+   🐢 응답 지연 (서버는 켜져 있음) · 응답 대기 타임아웃
 ```
 
 **복구만 있을 때**
@@ -143,7 +143,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 • 확인 시각: 2026-11-28 13:07:10
 
 1) URL: https://api.example.com/health
-   http code : 503 · 지속 시간: 3시간
+   ⚙️ 서비스 일시 중단 · HTTP 503 · 지속 시간: 3시간
 ```
 
 **여러 종류가 섞였을 때**
@@ -153,7 +153,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 💀 비정상 (1건)
 • URL: https://api.example.com/orders
-  http code : 502
+  ⚙️ 애플리케이션 다운 추정 · HTTP 502
 
 ✅ 복구 (1건)
 • URL: https://api.example.com/health
@@ -162,25 +162,28 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 섞인 경우 순서는 비정상 → 비정상 지속 → 복구입니다.
 
-- 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `http code` 대신 `오류 : timeout after 15s`처럼 원인을 표시합니다. 연결 단계에서 시간이 초과되면 `connect timeout after 15s`, 연결 후 응답을 기다리다 초과되면 `timeout after 15s`입니다.
-- 장애·장애 지속 알림은 대상마다 한 줄로, 추정 원인과 본 현상만 표시합니다. 예: `🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)` → [장애 원인 분석](#장애-원인-분석)
-- 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `http code : 200 (expected text not found in response body)`
+- 장애·장애 지속 알림은 대상마다 한 줄로 `추정 원인 · 실제로 본 현상`을 표시합니다. → [장애 원인 분석](#장애-원인-분석)
+  - HTTP 응답이 있으면 상태 코드: `⚙️ 서비스 일시 중단 · HTTP 503`
+  - 응답이 없으면 실패 종류: `🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃`
+  - 응답은 왔지만 다른 조건으로 실패하면 그 종류를 덧붙임: `⚙️ 서버는 응답, 내용 이상 · HTTP 200, 응답 내용 불일치`
+- 판단 근거(TCP 직접 연결 결과, 시도별 실패 종류, 재확인 결과)와 원본 오류 문구는 알림에 넣지 않고 [결과 리포트 API](#결과-리포트-api)의 `cause_evidence`, `error`에 남습니다.
+- 복구 알림은 `http code : 200 · 장애 시간: 2시간`처럼 상태 코드와 장애 시간을 표시합니다.
 - `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다. `show_url: false`인 대상은 `대상: <name>`으로 표시됩니다.
 - 장애만 있을 때의 `발생 시각`은 가장 먼저 실패가 감지된 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
 - 텔레그램 메시지 길이 제한(4096자)을 넘으면 여러 메시지로 나눠 보냅니다. 이어지는 메시지는 제목 끝에 `(계속)`이 붙고, 섞인 경우엔 해당 구역 제목도 다시 표시됩니다.
 
 ## 장애 원인 분석
 
-재확인까지 실패하면, 알림에 **서버가 꺼진 것인지, 서비스만 내려간 것인지, 단순히 느린 것인지**를 추정한 결과를 한 줄로 표시합니다. 괄호 안은 실제로 본 현상(실패 종류 또는 HTTP 상태 코드)입니다.
+재확인까지 실패하면, 알림에 **서버가 꺼진 것인지, 서비스만 내려간 것인지, 단순히 느린 것인지**를 추정한 결과를 한 줄로 표시합니다. `·` 뒤는 실제로 본 현상(실패 종류 또는 HTTP 상태 코드)입니다.
 
 ```
 💀 헬스체크 비정상 감지! (1건)
 • 발생 시각: 2026-12-01 03:12:40
 
 1) URL: https://home.example.com/health
-   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)
+   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃
 2) URL: https://api.example.com/orders
-   ⚙️ 애플리케이션 다운 추정 (HTTP 502)
+   ⚙️ 애플리케이션 다운 추정 · HTTP 502
 ```
 
 판단 근거(TCP 직접 연결 결과, 시도별 실패 종류, 재확인 결과 등)는 알림에 넣지 않고 결과 리포트 API의 `cause_evidence`에 남습니다.
@@ -333,11 +336,14 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
       "ok": false,
       "status_code": 503,
       "response_ms": 95,
-      "attempts": 4,
+      "attempts": 3,
       "error": "unexpected status 503",
       "failure_kind": "http",
       "cause": "⚙️ 서비스 일시 중단",
       "cause_evidence": ["서버는 켜져 있으나 서비스가 기동 중이거나 과부하/점검 중(503)", "응답 시간 95ms", "시도 3회: HTTP 오류 응답 ×3", "30초 후 재확인에서도 실패"],
+      "attempt_kinds": ["http", "http", "http"],
+      "confirmed": true,
+      "probe": null,
       "rate_limited": false,
       "state": "down",
       "consecutive_failures": 1,

@@ -73,9 +73,9 @@ docs/                               # 한국어 가이드
 • 발생 시각: 2026-11-28 10:30:25
 
 1) URL: https://api.example.com/health
-   http code : 503
+   ⚙️ 서비스 일시 중단 · HTTP 503
 2) URL: https://www.example.com
-   오류 : timeout after 15s
+   🐢 응답 지연 (서버는 켜져 있음) · 응답 대기 타임아웃
 ```
 
 ```
@@ -83,7 +83,7 @@ docs/                               # 한국어 가이드
 
 💀 비정상 (1건)
 • URL: https://api.example.com/orders
-  http code : 502
+  ⚙️ 애플리케이션 다운 추정 · HTTP 502
 
 ✅ 복구 (1건)
 • URL: https://api.example.com/health
