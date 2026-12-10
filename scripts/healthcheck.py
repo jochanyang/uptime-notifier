@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -370,6 +370,7 @@ class Probe:
     tcp: str  # "open" | "refused" | "timeout" | "unreachable" | "error" | "skipped"
     tcp_ms: int | None = None
     detail: str = ""  # may contain sensitive details: only goes to Telegram
+    ips: list[str] = field(default_factory=list)  # resolved addresses: only go to the report API
 
 
 @dataclass
@@ -596,8 +597,11 @@ def probe_host(t: Target, timeout: float = PROBE_TIMEOUT) -> Probe:
         return Probe(port, "fail", "skipped", detail=str(exc))
     except Exception as exc:  # pragma: no cover - defensive
         return Probe(port, "fail", "skipped", detail=f"{type(exc).__name__}: {exc}")
+    ips: list[str] = []
     for info in infos:
         REDACT.add(info[4][0])  # resolved IPs are as sensitive as the hostname
+        if info[4][0] not in ips:
+            ips.append(info[4][0])
 
     last: Probe | None = None
     for family, socktype, proto, _, addr in infos[:4]:
@@ -606,16 +610,16 @@ def probe_host(t: Target, timeout: float = PROBE_TIMEOUT) -> Probe:
         sock.settimeout(timeout)
         try:
             sock.connect(addr)
-            return Probe(port, "ok", "open", _ms(start))
+            return Probe(port, "ok", "open", _ms(start), ips=ips)
         except Exception as exc:
             kind = classify_exception(exc, connect_phase=True)
             tcp = {"refused": "refused", "connect_timeout": "timeout", "unreachable": "unreachable"}.get(kind, "error")
-            last = Probe(port, "ok", tcp, _ms(start), f"{type(exc).__name__}: {exc}")
+            last = Probe(port, "ok", tcp, _ms(start), f"{type(exc).__name__}: {exc}", ips=ips)
             if tcp == "refused":
                 return last  # a definite answer from the host
         finally:
             sock.close()
-    return last or Probe(port, "ok", "error", detail="no address")
+    return last or Probe(port, "ok", "error", detail="no address", ips=ips)
 
 
 _GATEWAY_STATUS = {
@@ -1185,8 +1189,42 @@ def should_report(mode: str, results: list[Result], events: list[Event]) -> bool
     return True  # always (default): every run is recorded
 
 
+AZURE_IMDS_LOCATION = ("http://169.254.169.254/metadata/instance/compute/location"
+                       "?api-version=2021-02-01&format=text")
+
+
+def runner_info() -> dict[str, Any]:
+    """Where this run executed. Failures of some targets depend on the runner's region / egress IP.
+
+    The region comes from RUNNER_REGION if set, otherwise (GitHub-hosted runners run on Azure)
+    from the Azure instance metadata service, best effort with a short timeout. The public IP
+    is not looked up here: the report API sees it as the caller's address.
+    """
+    info: dict[str, Any] = {
+        "os": os.environ.get("RUNNER_OS") or None,
+        "arch": os.environ.get("RUNNER_ARCH") or None,
+        "name": os.environ.get("RUNNER_NAME") or None,
+        "environment": os.environ.get("RUNNER_ENVIRONMENT") or None,
+        "region": (os.environ.get("RUNNER_REGION") or "").strip() or None,
+    }
+    if info["region"] is None and IN_ACTIONS and info["environment"] in (None, "github-hosted"):
+        info["region"] = azure_region()
+    return info
+
+
+def azure_region(timeout: float = 2) -> str | None:
+    req = urllib.request.Request(AZURE_IMDS_LOCATION, headers={"Metadata": "true"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # IMDS must not go through a proxy
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            region = resp.read(64).decode("ascii", "replace").strip()
+    except Exception:
+        return None
+    return region if re.fullmatch(r"[a-z0-9-]{2,40}", region) else None
+
+
 def build_report(results: list[Result], events: list[Event], state: dict[str, Any],
-                 now: float, run_url: str | None) -> dict[str, Any]:
+                 now: float, run_url: str | None, runner: dict[str, Any] | None = None) -> dict[str, Any]:
     event_by_key = {e.result.target.key: e.kind for e in events}
     items = []
     for r in results:
@@ -1204,6 +1242,9 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
             "failure_kind": (r.kind or None) if not r.ok else None,
             "cause": (r.cause or None) if not r.ok else None,
             "cause_evidence": (r.evidence or None) if not r.ok else None,
+            "attempt_kinds": (list(r.history) or None) if not r.ok and r.history else None,
+            "confirmed": r.confirmed if not r.ok else None,
+            "probe": _probe_report(r.probe),
             "rate_limited": r.rate_limited,
             "state": s.get("status", "up"),
             "consecutive_failures": int(s.get("fail_count", 0)),
@@ -1215,9 +1256,16 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
         "source": "uptime-notifier",
         "checked_at": _iso(now),
         "run_url": run_url,
+        "runner": runner or {},
         "summary": {"total": len(results), "up": len(results) - down, "down": down},
         "results": items,
     }
+
+
+def _probe_report(p: Probe | None) -> dict[str, Any] | None:
+    if p is None:
+        return None
+    return {"dns": p.dns, "tcp": p.tcp, "tcp_ms": p.tcp_ms, "port": p.port, "resolved_ips": p.ips or None}
 
 
 def _iso(ts: float | None) -> str | None:
@@ -1392,7 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
             warn(f"unknown REPORT_MODE '{mode}', using always")
             mode = "always"
         if should_report(mode, results, events):
-            payload = build_report(results, events, state, now, run_url)
+            payload = build_report(results, events, state, now, run_url, runner_info())
             if args.dry_run:
                 print("----- report payload (dry-run) -----")
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
