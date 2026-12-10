@@ -92,7 +92,7 @@ class ConfigTests(Base):
     def test_list_form_and_defaults(self):
         ts = hc.load_targets(json.dumps([{"name": "a", "url": "https://example.com"}]), "")
         self.assertEqual(ts[0].method, "GET")
-        self.assertEqual(ts[0].retries, 2)
+        self.assertEqual(ts[0].retries, 1)
 
     def test_status_spec(self):
         self.assertEqual(hc.parse_status_spec(["2xx", 404, "300-302"]), [(200, 299), (404, 404), (300, 302)])
@@ -681,9 +681,25 @@ class DiagnosisTests(Base):
                                            "targets": [{"name": "g", "url": self.base + "/gateway"}]})
         self.assertEqual(code, 0)
         self.assertIn("헬스체크 비정상 감지", printed)
-        self.assertIn("원인 : ⚙️ 애플리케이션 다운 추정", printed)
-        self.assertIn("30초 후 재확인에서도 실패", printed)
-        self.assertIn("시도 2회: HTTP 오류 응답 ×2", printed)
+        # The alert is one short line: cause and what was seen, no evidence list.
+        self.assertIn("⚙️ 애플리케이션 다운 추정 (HTTP 502)", printed)
+        self.assertNotIn("원인 :", printed)
+        self.assertNotIn("재확인에서도 실패", printed)
+        self.assertNotIn("시도 2회", printed)
+
+    def test_diagnosed_alert_is_one_line(self):
+        t, = self.targets([{"name": "a", "url": "https://a.example/"}])
+        r = hc.Result(t, False, None, 15000, "connect timeout after 15s", 3, kind="connect_timeout",
+                      cause="🔌 서버 꺼짐 또는 네트워크 단절 추정", evidence=["TCP 443 포트 직접 연결: 5초간 응답 없음"])
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            down = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
+            still = hc.build_messages([hc.Event("still_down", r, 0)], 3600)[0]
+        self.assertEqual(down, "💀 헬스체크 비정상 감지! (1건)\n• 발생 시각: 1970-01-01 09:00:00\n\n"
+                               "1) URL: https://a.example/\n   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)")
+        self.assertTrue(still.endswith("   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃) · 지속 시간: 1시간"))
+        r.status, r.kind, r.cause = 200, "content", "⚙️ 서버는 응답, 내용 이상"
+        msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
+        self.assertIn("⚙️ 서버는 응답, 내용 이상 (HTTP 200, 응답 내용 불일치)", msg)
 
     def test_message_without_diagnosis_is_unchanged(self):
         t, = self.targets([{"name": "a", "url": "https://a.example/"}])
