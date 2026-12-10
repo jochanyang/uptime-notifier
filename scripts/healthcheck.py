@@ -892,7 +892,8 @@ def _failure_text(r: Result) -> str:
 
     The full evidence list stays in the report API (cause_evidence); the
     Telegram alert only says what is wrong, e.g.
-    "🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)".
+    "🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃". Some causes already
+    contain parentheses, so the two parts are joined with " · ".
     """
     if not r.cause:
         return _status_text(r)  # not diagnosed: show the raw http code / error
@@ -904,7 +905,7 @@ def _failure_text(r: Result) -> str:
         seen = FAILURE_KINDS.get(r.kind, r.kind)
     else:
         seen = r.error or "unknown"
-    return f"{html.escape(r.cause)} ({html.escape(seen)})"
+    return f"{html.escape(r.cause)} · {html.escape(seen)}"
 
 
 def _entry_text(e: Event, now: float) -> str:

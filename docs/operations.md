@@ -78,6 +78,7 @@ cron-job.org나 GitHub 토큰이 멈추거나, 워크플로가 비활성화되�
 | `HEAD` 요청만 실패(405) | 서버가 HEAD를 지원하지 않음 → `GET` 사용 |
 | 응답 시간이 예상보다 김 | GitHub 러너는 주로 미국에 있어서 한국 서버까지 왕복 지연이 큼. `max_response_ms`는 여유 있게 |
 | 알림이 전혀 안 옴 | 이상이 없으면 09·17시 요약 외엔 안 오는 게 정상. Actions 탭에서 10분마다 실행이 생기는지, cron-job.org 실행 기록의 응답 코드(204/200)를 확인. `send_test_message`로 테스트 |
+| Actions에서 Run workflow를 눌렀는데 메시지가 안 옴 | 옵션 없이 실행하면 상태가 바뀐 대상이 있거나 요약 시각(09·17시 뒤 2시간 안, 아직 안 보낸 슬롯)일 때만 보냅니다. 지금 상태를 받아 보려면 `send_summary`, 연결만 확인하려면 `send_test_message`를 체크 |
 | 09·17시 외에도 "이상 없음"이 계속 옴 | 예전 방식 워크플로가 남아 있거나 cron-job.org body에 `send_summary`를 넣은 경우. body는 `{"ref":"main"}`만 |
 | cron-job.org 응답 401/403/404/422 | 토큰 만료·권한·주소 오타·워크플로 비활성화 → [응답 코드 표](cron-job-org.md#2-토큰이-동작하는지-먼저-확인-선택) |
 | `This workflow is disabled` / cron-job.org 응답 `422` | Actions 탭에서 워크플로가 꺼졌는지 확인하고 **Enable workflow** |

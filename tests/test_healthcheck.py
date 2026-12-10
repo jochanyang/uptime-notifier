@@ -749,7 +749,7 @@ class DiagnosisTests(Base):
         self.assertEqual(code, 0)
         self.assertIn("헬스체크 비정상 감지", printed)
         # The alert is one short line: cause and what was seen, no evidence list.
-        self.assertIn("⚙️ 애플리케이션 다운 추정 (HTTP 502)", printed)
+        self.assertIn("⚙️ 애플리케이션 다운 추정 · HTTP 502", printed)
         self.assertNotIn("원인 :", printed)
         self.assertNotIn("재확인에서도 실패", printed)
         self.assertNotIn("시도 2회", printed)
@@ -762,11 +762,11 @@ class DiagnosisTests(Base):
             down = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
             still = hc.build_messages([hc.Event("still_down", r, 0)], 3600)[0]
         self.assertEqual(down, "💀 헬스체크 비정상 감지! (1건)\n• 발생 시각: 1970-01-01 09:00:00\n\n"
-                               "1) URL: https://a.example/\n   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)")
-        self.assertTrue(still.endswith("   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃) · 지속 시간: 1시간"))
+                               "1) URL: https://a.example/\n   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃")
+        self.assertTrue(still.endswith("   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃 · 지속 시간: 1시간"))
         r.status, r.kind, r.cause = 200, "content", "⚙️ 서버는 응답, 내용 이상"
         msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
-        self.assertIn("⚙️ 서버는 응답, 내용 이상 (HTTP 200, 응답 내용 불일치)", msg)
+        self.assertIn("⚙️ 서버는 응답, 내용 이상 · HTTP 200, 응답 내용 불일치", msg)
 
     def test_message_without_diagnosis_is_unchanged(self):
         t, = self.targets([{"name": "a", "url": "https://a.example/"}])
