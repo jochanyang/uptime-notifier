@@ -276,11 +276,13 @@ class SummaryTests(Base):
                                                                                  rate_limited=True)], self.T9)
             bad = hc.build_summary([hc.Result(a, True, 200, 182, "", 1),
                                     hc.Result(b, False, None, 15000, "timeout after 15s", 3)], self.T9)
-        self.assertEqual(ok, ["✅ 헬스체크 정상 (2/2)\n• 확인 시각: 2026-11-28 09:07:00\n\n"
-                              "1) ✅ URL: https://a.example/\n   http code : 200 · 182ms\n"
-                              "2) ✅ URL: https://b.example/\n   http code : 429 (rate limited)"])
-        self.assertEqual(bad[0].splitlines()[0], "⚠️ 헬스체크 상태: 비정상 1건 (1/2 정상)")
-        self.assertIn("2) 💀 URL: https://b.example/\n   오류 : timeout after 15s", bad[0])
+        self.assertEqual(ok, ["✅ 서비스 체크 정상 (2/2)\n• 확인 시각: 2026-11-28 09:07:00\n\n"
+                              "<pre>No | 상태 | 대상               | 결과\n"
+                              "---+------+--------------------+------------------------\n"
+                              "1  | 정상 | https://a.example/ | HTTP 200 · 182ms\n"
+                              "2  | 정상 | https://b.example/ | HTTP 429 (rate limited)</pre>"])
+        self.assertEqual(bad[0].splitlines()[0], "⚠️ 서비스 체크 상태: 비정상 1건 (1/2 정상)")
+        self.assertIn("2  | 비정상 | https://b.example/ | 오류: timeout after 15s</pre>", bad[0])
 
     def _run_main(self, d, extra_env, argv=()):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
@@ -295,14 +297,14 @@ class SummaryTests(Base):
             env = {"SUMMARY_HOURS": "9,17", "ALERT_TIMEZONE": "Asia/Seoul"}
             first = self._run_main(d, env)
             self.assertEqual(len(first), 1)
-            self.assertTrue(first[0].startswith("✅ 헬스체크 정상 (1/1)"))
+            self.assertTrue(first[0].startswith("✅ 서비스 체크 정상 (1/1)"))
             self.assertEqual(self._run_main(d, env), [])  # same slot: not again
 
     def test_main_manual_summary_always(self):
         with tempfile.TemporaryDirectory() as d:
             msgs = self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])
             self.assertEqual(len(msgs), 1)
-            self.assertIn("헬스체크 정상 (1/1)", msgs[0])
+            self.assertIn("서비스 체크 정상 (1/1)", msgs[0])
             self.assertEqual(len(self._run_main(d, {"SUMMARY_HOURS": "off"}, ["--summary"])), 1)
 
     def test_main_forced_summary_counts_for_slot(self):
@@ -387,13 +389,13 @@ class OutputTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             msgs = hc.build_messages(events, self.T0)
         self.assertEqual(msgs, [
-            "💀 헬스체크 비정상 감지! (2건)\n"
+            "💀 서비스 체크 비정상 감지! (2건)\n"
             "• 발생 시각: 2026-11-28 10:30:25\n"
             "\n"
-            "1) URL: https://a.example/health?x=1\n"
-            "   http code : 503\n"
-            "2) URL: https://b.example/\n"
-            "   오류 : timeout after 15s"
+            "<pre>No | 대상                         | 결과\n"
+            "---+------------------------------+------------------------\n"
+            "1  | https://a.example/health?x=1 | HTTP 503\n"
+            "2  | https://b.example/           | 오류: timeout after 15s</pre>"
         ])
 
     def test_recovered_only_and_still_down_only(self):
@@ -402,10 +404,10 @@ class OutputTests(Base):
             ok = hc.build_messages([self._ev("recovered", a, 200, down_since=self.T0)], self.T0 + 7200)
             still = hc.build_messages([self._ev("still_down", a, 502, "unexpected status 502", self.T0)],
                                       self.T0 + 3600)
-        self.assertEqual(ok, ["✅ 헬스체크 정상 복구! (1건)\n• 복구 시각: 2026-11-28 12:30:25\n\n"
-                              "1) URL: https://a.example/\n   http code : 200 · 장애 시간: 2시간"])
-        self.assertEqual(still, ["⚠️ 헬스체크 비정상 지속! (1건)\n• 확인 시각: 2026-11-28 11:30:25\n\n"
-                                 "1) URL: https://a.example/\n   http code : 502 · 지속 시간: 1시간"])
+        self.assertTrue(ok[0].startswith("✅ 서비스 체크 정상 복구! (1건)\n• 복구 시각: 2026-11-28 12:30:25\n\n<pre>"))
+        self.assertIn("\n1  | https://a.example/ | HTTP 200 · 장애 시간: 2시간</pre>", ok[0])
+        self.assertTrue(still[0].startswith("⚠️ 서비스 체크 비정상 지속! (1건)\n• 확인 시각: 2026-11-28 11:30:25\n\n"))
+        self.assertIn("\n1  | https://a.example/ | HTTP 502 · 지속 시간: 1시간</pre>", still[0])
 
     def test_mixed_run(self):
         a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
@@ -415,15 +417,17 @@ class OutputTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             msgs = hc.build_messages(events, now)
         self.assertEqual(msgs, [
-            "📋 헬스체크 결과 (2026-11-28 12:37:10)\n"
+            "📋 서비스 체크 결과 (2026-11-28 12:37:10)\n"
             "\n"
             "💀 비정상 (1건)\n"
-            "• URL: https://a.example/\n"
-            "  http code : 502\n"
+            "<pre>No | 대상               | 결과\n"
+            "---+--------------------+---------\n"
+            "1  | https://a.example/ | HTTP 502</pre>\n"
             "\n"
             "✅ 복구 (1건)\n"
-            "• URL: https://b.example/\n"
-            "  http code : 200 · 장애 시간: 2시간"
+            "<pre>No | 대상               | 결과\n"
+            "---+--------------------+----------------------------\n"
+            "1  | https://b.example/ | HTTP 200 · 장애 시간: 2시간</pre>"
         ])
 
     def test_long_message_is_split(self):
@@ -432,20 +436,22 @@ class OutputTests(Base):
         msgs = hc.build_messages(events, self.T0)
         self.assertGreater(len(msgs), 1)
         self.assertTrue(all(len(m) <= hc.TELEGRAM_MAX_LEN for m in msgs))
-        self.assertTrue(msgs[1].startswith("💀 헬스체크 비정상 감지! (60건)\n• 발생 시각:"))
+        self.assertTrue(msgs[1].startswith("💀 서비스 체크 비정상 감지! (60건)\n• 발생 시각:"))
+        for m in msgs:  # every part is valid HTML on its own
+            self.assertEqual(m.count("<pre>"), m.count("</pre>"))
         self.assertIn("(계속)", msgs[1])
         joined = "\n".join(msgs)
         for i in range(60):
             self.assertIn(f"https://host{i}.example/", joined)
-        self.assertIn("60) URL:", msgs[-1])
+        self.assertIn("\n60 | https://host59.example/", msgs[-1])
 
     def test_split_mixed_repeats_section_title(self):
         a, b, c = self.targets([{"name": n, "url": f"https://{n}.example/"} for n in "abc"])
         events = [self._ev("down", a, 500, "unexpected status 500", 0), self._ev("down", b, 500, "unexpected status 500", 0),
                   self._ev("recovered", c, 200, down_since=0)]
-        msgs = hc.build_messages(events, 0, limit=120)
+        msgs = hc.build_messages(events, 0, limit=180)
         self.assertGreater(len(msgs), 1)
-        self.assertTrue(all(len(m) <= 120 for m in msgs))
+        self.assertTrue(all(len(m) <= 180 for m in msgs))
         for m in msgs[1:]:
             self.assertIn("(계속)", m.splitlines()[0])
             self.assertRegex(m.splitlines()[2], r"^(💀 비정상|✅ 복구) \(\d건\)$")
@@ -453,8 +459,8 @@ class OutputTests(Base):
     def test_extra_reason_and_escaping(self):
         t = self.targets([{"name": "<api>", "url": "https://svc.example/?a=1&b=2", "show_url": False}])[0]
         msg = hc.build_messages([self._ev("down", t, 200, "expected text not found in response body", 0)], 0)[0]
-        self.assertIn("1) 대상: &lt;api&gt;", msg)
-        self.assertIn("http code : 200 (expected text not found in response body)", msg)
+        self.assertIn("1  | &lt;api&gt; |", msg)
+        self.assertIn("HTTP 200 (expected text not found in response body)", msg)
         self.assertNotIn("svc.example", msg)
         t2 = self.targets([{"name": "x", "url": "https://svc.example/?a=1&b=2"}])[0]
         msg = hc.build_messages([self._ev("down", t2, 500, "unexpected status 500", 0)], 0)[0]
@@ -472,7 +478,7 @@ class OutputTests(Base):
             code = hc.main(["--dry-run", "--state", state])
             printed = "".join(c.args[0] for c in out.write.call_args_list)
             self.assertEqual(code, 0)
-            self.assertIn("헬스체크 비정상 감지", printed)
+            self.assertIn("서비스 체크 비정상 감지", printed)
             # On GitHub Actions the only lines allowed to carry the host are
             # ::add-mask:: commands, which the runner consumes instead of displaying.
             leaked = [line for line in printed.splitlines()
@@ -740,14 +746,14 @@ class DiagnosisTests(Base):
         self.assertEqual(code, 0)
         self.assertEqual(Handler.flaky503_calls, 2)
         sleep.assert_any_call(30.0)
-        self.assertNotIn("헬스체크 비정상 감지", printed)
+        self.assertNotIn("서비스 체크 비정상 감지", printed)
         self.assertIn("passed on re-check", printed)
 
     def test_recheck_fails_alert_has_cause(self):
         code, printed, _ = self._run_main({"defaults": {"retries": 0, "confirm_delay": 30},
                                            "targets": [{"name": "g", "url": self.base + "/gateway"}]})
         self.assertEqual(code, 0)
-        self.assertIn("헬스체크 비정상 감지", printed)
+        self.assertIn("서비스 체크 비정상 감지", printed)
         # The alert is one short line: cause and what was seen, no evidence list.
         self.assertIn("⚙️ 애플리케이션 다운 추정 · HTTP 502", printed)
         self.assertNotIn("원인 :", printed)
@@ -761,9 +767,9 @@ class DiagnosisTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             down = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
             still = hc.build_messages([hc.Event("still_down", r, 0)], 3600)[0]
-        self.assertEqual(down, "💀 헬스체크 비정상 감지! (1건)\n• 발생 시각: 1970-01-01 09:00:00\n\n"
-                               "1) URL: https://a.example/\n   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃")
-        self.assertTrue(still.endswith("   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃 · 지속 시간: 1시간"))
+        self.assertTrue(down.startswith("💀 서비스 체크 비정상 감지! (1건)\n• 발생 시각: 1970-01-01 09:00:00\n\n<pre>"))
+        self.assertTrue(down.endswith("\n1  | https://a.example/ | 🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃</pre>"))
+        self.assertTrue(still.endswith(" | 🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃 · 지속 시간: 1시간</pre>"))
         r.status, r.kind, r.cause = 200, "content", "⚙️ 서버는 응답, 내용 이상"
         msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
         self.assertIn("⚙️ 서버는 응답, 내용 이상 · HTTP 200, 응답 내용 불일치", msg)

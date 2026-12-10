@@ -114,7 +114,7 @@ jq -c . targets.json | gh secret set TARGETS_JSON
 
 1. **Actions** 탭 → 왼쪽 **Health Check** → **Run workflow**
 2. `send_test_message` 체크 → **Run workflow** → 텔레그램에 "테스트 메시지입니다"가 오면 토큰·채팅 ID 설정 완료
-3. `send_test_message`는 해제하고 `send_summary`를 체크해 한 번 더 실행 → 텔레그램에 `✅ 헬스체크 정상 (N/N)` 요약이 오고, 실행 결과의 **Summary**에서 대상별 ✅/❌를 확인할 수 있습니다.
+3. `send_test_message`는 해제하고 `send_summary`를 체크해 한 번 더 실행 → 텔레그램에 `✅ 서비스 체크 정상 (N/N)` 요약이 오고, 실행 결과의 **Summary**에서 대상별 ✅/❌를 확인할 수 있습니다.
 
 아무것도 체크하지 않고 실행하면 평소 10분 주기 실행과 똑같이 동작합니다. 이상이 없고 09시·17시대가 아니면 텔레그램은 오지 않습니다. 이미 장애인 대상이 있으면 💀 장애 알림이 옵니다.
 
