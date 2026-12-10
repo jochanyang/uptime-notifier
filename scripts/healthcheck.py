@@ -1193,7 +1193,7 @@ def write_summary(results: list[Result], events: list[Event]) -> None:
 # Result report to an external API
 # --------------------------------------------------------------------------
 
-DEFAULT_REPORT_MODE = "error"
+DEFAULT_REPORT_MODE = "all"
 REPORT_MODES = ("error", "all")
 
 

@@ -18,7 +18,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 - **텔레그램 테스트 메시지** (`send_test_message`)
 - **정상 상태 요약**: 매일 09시·17시(설정 가능)에 하루 한 번씩 "이상 없음" 요약 전송. 실행 방식(cron-job.org, 수동)과 관계없이 같은 규칙
 - **무음 시간대**: 평일 22~08시, 토·일 22~10시엔 소리 없이 전송 (`QUIET_HOURS`, `QUIET_HOURS_WEEKEND`로 변경)
-- **결과 기록 API**: 체크 결과를 지정한 API로 JSON POST (`REPORT_URL`, 기본 `REPORT_MODE=error`로 실패 대상만 전송, `all` 설정 시 매 실행 전체 전송)
+- **결과 기록 API**: 체크 결과를 지정한 API로 JSON POST (`REPORT_URL`, 기본 `REPORT_MODE=all`로 매 실행 전체 전송, `error` 설정 시 실패 대상만 전송)
 - 의존성 없음 (Python 표준 라이브러리만 사용)
 
 ## 빠른 시작
@@ -34,14 +34,14 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `TELEGRAM_CHAT_ID` | ✅ | 알림 받을 채팅 ID |
    | `TARGETS_JSON` | ✅ | 체크 대상 JSON |
    | `TELEGRAM_THREAD_ID` | | 포럼(토픽) 그룹의 토픽 ID |
-   | `REPORT_URL` | | 체크 결과 기록을 받을 API 주소 (기본 실패 대상만, `REPORT_MODE=all` 시 전체) → [리포트 API](docs/configuration.md#결과-리포트-api) |
+   | `REPORT_URL` | | 체크 결과 기록을 받을 API 주소 (기본 매 실행 전체, `REPORT_MODE=error` 시 실패 대상만) → [리포트 API](docs/configuration.md#결과-리포트-api) |
    | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
 
 4. 선택 설정은 같은 화면의 **Variables 탭**에 등록합니다 (비워 두면 기본값 사용).
 
    | 이름 | 기본값 | 설명 |
    |---|---|---|
-   | `REPORT_MODE` | `error` | 리포트 API 전송 범위: `error`(실패 대상만), `all`(성공·실패 전체) |
+   | `REPORT_MODE` | `all` | 리포트 API 전송 범위: `all`(성공·실패 전체), `error`(실패 대상만) |
    | `ALERT_TIMEZONE` | `Asia/Seoul` | 알림·요약 기준 시간대 |
    | `SUMMARY_HOURS` | `9,17` | 매일 상태 요약 시각 (`off`로 비활성화) |
    | `QUIET_HOURS` | `22-8` | 평일 무음 시간대 (`off`로 비활성화) |
