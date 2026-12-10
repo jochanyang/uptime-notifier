@@ -17,7 +17,7 @@
 
 ```json
 {
-  "defaults": { "timeout": 15, "retries": 2, "alert_after": 1 },
+  "defaults": { "timeout": 15, "retries": 1, "alert_after": 1 },
   "targets": [
     { "name": "web", "url": "https://example.com" },
     { "name": "api", "url": "https://api.example.com/health", "timeout": 5 }
@@ -83,7 +83,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 | 필드 | 기본값 | 설명 |
 |---|---|---|
-| `retries` | `2` | 한 번 실행 안에서 실패 시 재시도 횟수 (총 시도 = `retries + 1`) |
+| `retries` | `1` | 한 번 실행 안에서 실패 시 재시도 횟수 (총 시도 = `retries + 1`). 새 장애는 `confirm_delay` 재확인이 한 번 더 붙어 기본값이면 재시도 2회(총 3회 시도) 후 알림 |
 | `retry_delay` | `3` | 재시도 간격(초) |
 | `confirm_delay` | `30` | 새 장애 알림을 보내기 직전에 이만큼(초) 기다렸다가 **한 번 더** 체크. 그때 성공하면 알림을 보내지 않음. `0`이면 재확인 없이 바로 알림 |
 | `alert_after` | `1` | **연속 몇 번의 실행**에서 실패해야 장애 알림을 보낼지. 10분 주기라서 `2`면 약 10~20분 연속 장애 후 알림. 배포 중 잠깐 내려가는 걸 거르려면 `2` 권장 |
@@ -163,7 +163,7 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 섞인 경우 순서는 비정상 → 비정상 지속 → 복구입니다.
 
 - 타임아웃이나 연결 실패처럼 HTTP 응답이 없으면 `http code` 대신 `오류 : timeout after 15s`처럼 원인을 표시합니다. 연결 단계에서 시간이 초과되면 `connect timeout after 15s`, 연결 후 응답을 기다리다 초과되면 `timeout after 15s`입니다.
-- 장애·장애 지속 알림에는 `원인 :` 줄과 근거가 붙습니다. → [장애 원인 분석](#장애-원인-분석)
+- 장애·장애 지속 알림은 대상마다 한 줄로, 추정 원인과 본 현상만 표시합니다. 예: `🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)` → [장애 원인 분석](#장애-원인-분석)
 - 응답은 왔지만 다른 조건으로 실패하면 이유를 괄호로 덧붙입니다. 예: `http code : 200 (expected text not found in response body)`
 - `URL`은 `params`를 붙인 실제 요청 주소입니다. 비공개 텔레그램 채팅에만 가고 Actions 로그·Summary에는 찍히지 않습니다. `show_url: false`인 대상은 `대상: <name>`으로 표시됩니다.
 - 장애만 있을 때의 `발생 시각`은 가장 먼저 실패가 감지된 시각입니다(`alert_after`가 2 이상이면 첫 실패 시각).
@@ -171,20 +171,19 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 ## 장애 원인 분석
 
-재확인까지 실패하면, 알림에 **서버가 꺼진 것인지, 서비스만 내려간 것인지, 단순히 느린 것인지**를 추정한 결과와 근거를 붙입니다.
+재확인까지 실패하면, 알림에 **서버가 꺼진 것인지, 서비스만 내려간 것인지, 단순히 느린 것인지**를 추정한 결과를 한 줄로 표시합니다. 괄호 안은 실제로 본 현상(실패 종류 또는 HTTP 상태 코드)입니다.
 
 ```
 💀 헬스체크 비정상 감지! (1건)
 • 발생 시각: 2026-12-01 03:12:40
 
 1) URL: https://home.example.com/health
-   오류 : connect timeout after 15s
-   원인 : 🔌 서버 꺼짐 또는 네트워크 단절 추정
-     - HTTP 요청: 연결 단계 15초 타임아웃
-     - TCP 443 포트 직접 연결: 5초간 응답 없음
-     - 시도 4회: 연결 타임아웃 ×4
-     - 30초 후 재확인에서도 실패
+   🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)
+2) URL: https://api.example.com/orders
+   ⚙️ 애플리케이션 다운 추정 (HTTP 502)
 ```
+
+판단 근거(TCP 직접 연결 결과, 시도별 실패 종류, 재확인 결과 등)는 알림에 넣지 않고 결과 리포트 API의 `cause_evidence`에 남습니다.
 
 HTTP 응답이 아예 없을 때는 실패 종류에 더해, 해당 호스트의 포트(https는 443, http는 80, URL에 포트가 있으면 그 포트)로 **TCP 연결만 따로 시도**(최대 5초)해서 판단합니다.
 
@@ -202,7 +201,7 @@ HTTP 응답이 아예 없을 때는 실패 종류에 더해, 해당 호스트의
 | 🔌 원본 서버 꺼짐 추정 등 | HTTP 520~526 | Cloudflare를 거칠 때 원본 서버 상태 |
 | ⚙️ 서버 내부 오류 / 예상과 다른 응답 | 그 밖의 HTTP 상태 코드 | 서버는 켜져 있고 응답함 |
 
-여러 번 시도한 결과가 바뀐 경우 그 흐름도 근거로 붙입니다.
+여러 번 시도한 결과가 바뀐 경우 그 흐름도 근거(`cause_evidence`)에 남깁니다.
 - `응답 없음 → 연결 거부로 바뀜`: 서버가 재부팅을 마치고 OS는 올라왔지만 서비스가 아직 안 뜬 상태일 수 있습니다.
 - `연결 거부 → 응답 없음으로 바뀜`: 서버가 종료·재부팅되는 중일 수 있습니다.
 
@@ -338,10 +337,7 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
       "error": "unexpected status 503",
       "failure_kind": "http",
       "cause": "⚙️ 서비스 일시 중단",
-      "cause_evidence": ["서버는 켜져 있으나 서비스가 기동 중이거나 과부하/점검 중(503)", "응답 시간 95ms", "시도 4회: HTTP 오류 응답 ×4", "30초 후 재확인에서도 실패"],
-      "attempt_kinds": ["http", "http", "http", "http"],
-      "confirmed": true,
-      "probe": null,
+      "cause_evidence": ["서버는 켜져 있으나 서비스가 기동 중이거나 과부하/점검 중(503)", "응답 시간 95ms", "시도 3회: HTTP 오류 응답 ×3", "30초 후 재확인에서도 실패"],
       "rate_limited": false,
       "state": "down",
       "consecutive_failures": 1,

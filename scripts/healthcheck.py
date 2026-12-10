@@ -45,7 +45,7 @@ ALLOWED_METHODS = {"HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 DEFAULTS: dict[str, Any] = {
     "method": "GET",
     "timeout": 15,
-    "retries": 2,
+    "retries": 1,
     "retry_delay": 3,
     "confirm_delay": 30,
     "expected_status": ["200-399"],
@@ -887,14 +887,30 @@ def _status_text(r: Result) -> str:
     return f"오류 : {html.escape(r.error or 'unknown')}"
 
 
-def _cause_text(r: Result, indent: str) -> str:
-    """Extra lines with the diagnosed cause of a failure (empty if not diagnosed)."""
-    if r.ok or not r.cause:
-        return ""
-    text = f"\n{indent}원인 : {html.escape(r.cause)}"
-    for item in r.evidence or []:
-        text += f"\n{indent}  - {html.escape(item)}"
-    return text
+def _failure_text(r: Result) -> str:
+    """One short line for a failed target: diagnosed cause and what was seen.
+
+    The full evidence list stays in the report API (cause_evidence); the
+    Telegram alert only says what is wrong, e.g.
+    "🔌 서버 꺼짐 또는 네트워크 단절 추정 (연결 타임아웃)".
+    """
+    if not r.cause:
+        return _status_text(r)  # not diagnosed: show the raw http code / error
+    if r.status is not None:
+        seen = f"HTTP {r.status}"
+        if r.kind in ("content", "slow"):
+            seen += f", {FAILURE_KINDS[r.kind]}"
+    elif r.kind and r.kind != "other":
+        seen = FAILURE_KINDS.get(r.kind, r.kind)
+    else:
+        seen = r.error or "unknown"
+    return f"{html.escape(r.cause)} ({html.escape(seen)})"
+
+
+def _entry_text(e: Event, now: float) -> str:
+    """Status line of an alert entry: short failure line, or http code when up."""
+    body = _status_text(e.result) if e.result.ok else _failure_text(e.result)
+    return body + _duration_suffix(e, now)
 
 
 def _duration_suffix(ev: Event, now: float) -> str:
@@ -965,8 +981,7 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
             when = now
         header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
         entries = [
-            (None, f"{i}) {_target_label(e.result.target)}\n   {_status_text(e.result)}{_duration_suffix(e, now)}"
-                   f"{_cause_text(e.result, '   ')}")
+            (None, f"{i}) {_target_label(e.result.target)}\n   {_entry_text(e, now)}")
             for i, e in enumerate(group, 1)
         ]
         return _pack(header, entries, limit)
@@ -977,8 +992,7 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
         group = by_kind[kind]
         section = f"{_KINDS[kind][2]} ({len(group)}건)"
         for e in group:
-            entries.append((section, f"• {_target_label(e.result.target)}\n  {_status_text(e.result)}"
-                                     f"{_duration_suffix(e, now)}{_cause_text(e.result, '  ')}"))
+            entries.append((section, f"• {_target_label(e.result.target)}\n  {_entry_text(e, now)}"))
     return _pack(header, entries, limit)
 
 

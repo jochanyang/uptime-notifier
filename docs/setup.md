@@ -21,7 +21,7 @@ cp examples/targets.example.json targets.json   # 실제 주소로 수정
 
 ```json
 {
-  "defaults": { "timeout": 15, "retries": 2 },
+  "defaults": { "timeout": 15, "retries": 1 },
   "targets": [
     { "name": "web", "url": "https://www.example.com", "method": "HEAD" },
     { "name": "api", "url": "https://api.example.com/health", "expected_status": [200] },
