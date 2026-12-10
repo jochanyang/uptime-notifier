@@ -603,17 +603,28 @@ class ReportTests(Base):
         with mock.patch("urllib.request.build_opener", return_value=opener):
             self.assertIsNone(hc.azure_region())
 
-    def test_main_skips_report_when_all_ok_by_default(self):
+    def test_main_skips_report_when_all_ok_in_error_mode(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "error"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_report") as rpt, \
+                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+            tg.assert_not_called()
+            rpt.assert_not_called()
+
+    def test_main_reports_all_by_default(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
                "REPORT_URL": self.base + "/report"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
-                mock.patch.object(hc, "send_report") as rpt, \
-                mock.patch.object(hc, "send_telegram") as tg, mock.patch("sys.stdout"):
+                mock.patch.object(hc, "send_telegram"), mock.patch("sys.stdout"):
             os.environ.pop("REPORT_MODE", None)
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
-            tg.assert_not_called()
-            rpt.assert_not_called()
+        body = json.loads(Handler.last_request["body"])
+        self.assertEqual(body["summary"], {"total": 1, "up": 1, "down": 0})
+        self.assertEqual([r["name"] for r in body["results"]], ["ok"])
 
     def test_main_reports_all_when_mode_is_all(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
@@ -628,16 +639,16 @@ class ReportTests(Base):
         self.assertEqual(body["summary"], {"total": 1, "up": 1, "down": 0})
         self.assertEqual([r["name"] for r in body["results"]], ["ok"])
 
-    def test_main_sends_only_errors_by_default(self):
+    def test_main_sends_only_errors_in_error_mode(self):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [
             {"name": "ok", "url": self.base + "/ok"},
             {"name": "bad", "url": self.base + "/fail"},
         ]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
-               "REPORT_URL": self.base + "/report", "REPORT_HEADERS": '{"Authorization": "Bearer rpt-token"}'}
+               "REPORT_URL": self.base + "/report", "REPORT_MODE": "error",
+               "REPORT_HEADERS": '{"Authorization": "Bearer rpt-token"}'}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
                 mock.patch.object(hc, "send_telegram"), mock.patch("sys.stdout"):
-            os.environ.pop("REPORT_MODE", None)
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
         req = Handler.last_request
         self.assertEqual((req["method"], req["path"]), ("POST", "/report"))
