@@ -7,7 +7,7 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
 
 - **여러 URL 체크**: `TARGETS_JSON` 시크릿 하나에 JSON 리스트로 관리
 - **HEAD / GET / POST** (PUT, PATCH, DELETE, OPTIONS도 지원), 쿼리 파라미터·헤더·JSON/폼/원문 바디
-- **성공 조건**: 기대 상태 코드(`200`, `2xx`, `200-299`), 응답 본문 포함 문자열, 최대 응답 시간
+- **성공 조건**: 기대 상태 코드(기본 `200-399`, `401`, `403` / 대상별 `200`, `2xx` 등 지정 가능), 응답 본문 포함 문자열, 최대 응답 시간
 - **재시도**와 타임아웃: 일시적인 네트워크 오류로 알림이 오지 않게. 새 장애는 알리기 전에 30초 뒤 한 번 더 확인(`confirm_delay`)
 - **장애 원인 분석**: 서버 꺼짐 / 서비스만 꺼짐 / 응답·연결 지연 / DNS / HTTP 오류를 알림에 한 줄로 표시 (근거는 결과 리포트에)
 - **상태 기반 알림**: 정상→장애, 장애→복구로 바뀔 때만 알림 (실행마다 같은 알림이 쌓이지 않음)
@@ -37,11 +37,19 @@ GitHub Actions로 웹 서비스를 주기적으로 헬스체크하고, 장애가
    | `REPORT_URL` | | 체크 결과 기록을 받을 API 주소 (기본 실패 대상만, `REPORT_MODE=all` 시 전체) → [리포트 API](docs/configuration.md#결과-리포트-api) |
    | `REPORT_HEADERS` | | 리포트 API 인증 헤더 (JSON 객체) |
 
-4. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 요약을 바로 받아 보려면 `send_summary`를 체크합니다.
-5. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
-6. 이후엔 10분마다 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
+4. 선택 설정은 같은 화면의 **Variables 탭**에 등록합니다 (비워 두면 기본값 사용).
 
-선택 설정(Variables 탭): `ALERT_TIMEZONE`(기본 `Asia/Seoul`), `SUMMARY_HOURS`(기본 `9,17`, `off`로 끔), `QUIET_HOURS`(평일 무음, 기본 `22-8`), `QUIET_HOURS_WEEKEND`(주말 무음, 기본 `22-10`), `REPORT_MODE`(기본 `error`, 전체 전송은 `all`).
+   | 이름 | 기본값 | 설명 |
+   |---|---|---|
+   | `REPORT_MODE` | `error` | 리포트 API 전송 범위: `error`(실패 대상만), `all`(성공·실패 전체) |
+   | `ALERT_TIMEZONE` | `Asia/Seoul` | 알림·요약 기준 시간대 |
+   | `SUMMARY_HOURS` | `9,17` | 매일 상태 요약 시각 (`off`로 비활성화) |
+   | `QUIET_HOURS` | `22-8` | 평일 무음 시간대 (`off`로 비활성화) |
+   | `QUIET_HOURS_WEEKEND` | `22-10` | 주말 무음 시간대 |
+
+5. **Actions → Health Check → Run workflow**에서 `send_test_message`를 체크하고 실행해 텔레그램 수신을 확인합니다. 요약을 바로 받아 보려면 `send_summary`를 체크합니다.
+6. [cron-job.org에 10분마다 실행하는 작업을 등록](docs/cron-job-org.md)합니다 (이 저장소만 Actions 쓰기 권한을 준 토큰 사용).
+7. 이후엔 10분마다 체크해서 이상이 있을 때만 알림이 오고, 매일 09시·17시(KST)경에 "이상 없음" 요약이 옵니다.
 
 ## 문서
 
