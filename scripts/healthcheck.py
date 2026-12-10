@@ -48,7 +48,7 @@ DEFAULTS: dict[str, Any] = {
     "retries": 1,
     "retry_delay": 3,
     "confirm_delay": 30,
-    "expected_status": ["200-399"],
+    "expected_status": ["200-399", 401, 403],
     "follow_redirects": True,
     "verify_ssl": True,
     "alert_after": 1,

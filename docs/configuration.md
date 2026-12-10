@@ -56,12 +56,12 @@ User-Agent는 기본 `uptime-notifier/1.0 (+GitHub Actions)`이며 `headers`의 
 
 | 필드 | 기본값 | 설명 |
 |---|---|---|
-| `expected_status` | `["200-399"]` | 정상으로 볼 상태 코드. `200`, `"2xx"`, `"200-299"` 또는 이들의 배열 |
+| `expected_status` | `["200-399", 401, 403]` | 정상으로 볼 상태 코드. `200`, `"2xx"`, `"200-299"` 또는 이들의 배열 |
 | `expected_body_contains` | | 응답 본문에 이 문자열이 있어야 정상 (`HEAD` 불가, 앞 2MB만 검사) |
 | `max_response_ms` | | 응답이 이보다 느리면 장애로 판단 |
 | `treat_429_as` | `"up"` | 재시도 후에도 `429 Too Many Requests`면 어떻게 볼지. `"up"`은 정상(서버는 살아 있고 요청만 제한함), `"down"`은 장애 |
 
-> 💡 `expected_status` 기본값에 3xx가 포함된 건 `follow_redirects: false`일 때를 위한 것입니다. 리다이렉트를 따라가면 최종 응답 코드로 판단합니다.
+> 💡 `expected_status` 기본값에 `3xx`가 포함된 건 `follow_redirects: false`일 때를 위한 것이고, `401`·`403`이 포함된 건 인증·권한 체크 응답도 서비스가 정상 동작 중이라고 보기 때문입니다. 리다이렉트를 따라가면 최종 응답 코드로 판단하며, 인증 실패를 장애로 잡고 싶은 대상은 `"expected_status": [200]`처럼 명시하세요.
 
 #### 429 (요청 너무 많음) 처리
 

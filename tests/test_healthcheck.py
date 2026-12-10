@@ -50,6 +50,10 @@ class Handler(BaseHTTPRequestHandler):
             code, text = 503, "down"
         elif self.path.startswith("/gateway"):
             code, text = 502, "bad gateway"
+        elif self.path.startswith("/unauthorized"):
+            code, text = 401, "unauthorized"
+        elif self.path.startswith("/forbidden"):
+            code, text = 403, "forbidden"
         elif self.path.startswith("/redirect"):
             self.send_response(302)
             self.send_header("Location", "/ok")
@@ -163,6 +167,18 @@ class CheckTests(Base):
         r = hc.check(t, "ua")
         self.assertFalse(r.ok)
         self.assertIsNone(r.status)
+
+    def test_auth_status_counts_as_up_by_default(self):
+        for path, code in (("/unauthorized", 401), ("/forbidden", 403)):
+            t = self.targets([{"name": f"auth-{code}", "url": self.base + path, "retries": 2}])[0]
+            r = hc.check(t, "ua")
+            self.assertTrue(r.ok, f"HTTP {code} should be treated as up by default")
+            self.assertEqual((r.status, r.attempts), (code, 1))
+
+            strict = self.targets([{"name": f"strict-{code}", "url": self.base + path, "expected_status": [200]}])[0]
+            r_strict = hc.check(strict, "ua")
+            self.assertFalse(r_strict.ok)
+            self.assertEqual(r_strict.status, code)
 
     def test_retries(self):
         t = self.targets([{"name": "f", "url": self.base + "/fail", "retries": 2}])[0]
