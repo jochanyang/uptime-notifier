@@ -62,6 +62,13 @@ TARGETS_JSON="$(cat targets.json)" python3 scripts/healthcheck.py --dry-run
 2. 다시 실행 → 알림 없음 (이미 장애 상태)
 3. URL을 `https://httpbin.org/status/200`으로 바꾸면 `url`이 바뀌어 새 대상으로 취급되니, 대신 `expected_status`를 `[503]`으로 바꾸고 실행 → ✅ 서비스 체크 정상 복구!
 
+로컬 실행에서는 적응형 복구 추적이 기본 꺼짐(`RECOVERY_WATCH_SECONDS=0`)이라 바로 종료됩니다. 복구 추적 루프까지 로컬에서 확인하려면 환경 변수를 지정하세요.
+
+```bash
+RECOVERY_WATCH_SECONDS=60 RECOVERY_WATCH_INTERVAL=10 \
+  python3 scripts/healthcheck.py --config targets.json --dry-run --state .state/local.json
+```
+
 ## 4. 옵션
 
 | 옵션 | 설명 |
