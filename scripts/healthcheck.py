@@ -20,6 +20,8 @@ import errno
 import hashlib
 import hmac
 import html
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -363,6 +365,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 @dataclass
+class StageTimings:
+    """Per-stage durations (ms) collected during an HTTP/HTTPS request."""
+    is_https: bool = False
+    dns_ms: int | None = None
+    tcp_ms: int | None = None
+    tls_ms: int | None = None
+    ttfb_ms: int | None = None
+    transfer_ms: int | None = None
+    tls_proto: str | None = None
+    resolved_ips: list[str] = field(default_factory=list)
+    failed_at: str | None = None
+
+
+@dataclass
 class Probe:
     """Low-level reachability of the target's host, used only to explain a failure."""
     port: int
@@ -389,6 +405,8 @@ class Result:
     probe: Probe | None = None
     cause: str = ""  # human readable verdict (Korean), set by diagnose()
     evidence: list[str] | None = None  # facts behind the verdict
+    fail_stage: str = ""  # "DNS" | "TCP" | "TLS" | "TTFB" | "TRANSFER" | "HTTP" | "BODY" | "SLOW" | ""
+    timings: StageTimings | None = None
 
 
 # Failure categories and how they read in an alert.
@@ -433,16 +451,186 @@ def _status_ok(status: int, ranges: list[tuple[int, int]]) -> bool:
     return any(lo <= status <= hi for lo, hi in ranges)
 
 
+def _ip_subnet(ip_str: str) -> str | None:
+    """Return the /24 (IPv4) or /64 (IPv6) network CIDR for an IP address."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return None
+    prefix = 24 if addr.version == 4 else 64
+    return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
+
+
+def _redact_ip_and_subnet(ip_str: str) -> None:
+    REDACT.add(ip_str)
+    subnet = _ip_subnet(ip_str)
+    if subnet:
+        REDACT.add(subnet)
+
+
+def _infer_stage_from_kind(kind: str) -> str:
+    return {
+        "dns": "DNS",
+        "refused": "TCP",
+        "unreachable": "TCP",
+        "connect_timeout": "TCP",
+        "ssl": "TLS",
+        "read_timeout": "TTFB",
+        "reset": "TTFB",
+        "http": "HTTP",
+        "rate_limited": "HTTP",
+        "content": "BODY",
+        "slow": "SLOW",
+    }.get(kind, "")
+
+
+def _connect_tcp_timed(conn: http.client.HTTPConnection, timings: StageTimings, is_https: bool) -> None:
+    timings.is_https = is_https
+    timings.dns_ms = None
+    timings.tcp_ms = None
+    timings.tls_ms = None
+    timings.ttfb_ms = None
+    timings.transfer_ms = None
+    timings.tls_proto = None
+    timings.resolved_ips = []
+    timings.failed_at = "DNS"
+
+    dns_start = time.monotonic()
+    infos = socket.getaddrinfo(conn.host, conn.port, 0, socket.SOCK_STREAM)
+    timings.dns_ms = _ms(dns_start)
+    ips: list[str] = []
+    for info in infos:
+        ip_str = info[4][0]
+        _redact_ip_and_subnet(ip_str)
+        if ip_str not in ips:
+            ips.append(ip_str)
+    timings.resolved_ips = ips
+
+    timings.failed_at = "TCP"
+    tcp_start = time.monotonic()
+    sock: socket.socket | None = None
+    last_err: BaseException | None = None
+    for af, socktype, proto, _, sa in infos:
+        s: socket.socket | None = None
+        try:
+            s = socket.socket(af, socktype, proto)
+            if conn.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                s.settimeout(conn.timeout)
+            if conn.source_address:
+                s.bind(conn.source_address)
+            s.connect(sa)
+            sock = s
+            break
+        except BaseException as exc:
+            last_err = exc
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    if sock is None:
+        if last_err is not None:
+            raise last_err
+        raise OSError("getaddrinfo returns an empty list")
+    timings.tcp_ms = _ms(tcp_start)
+    conn.sock = sock
+    if conn._tunnel_host:
+        conn._tunnel()
+
+
+class _TimedConnectionMixin:
+    _timings: StageTimings
+    _ttfb_start: float | None
+
+    def endheaders(self, *args: Any, **kwargs: Any) -> None:
+        super().endheaders(*args, **kwargs)  # type: ignore[misc]
+        self._ttfb_start = time.monotonic()
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        self._timings.failed_at = "TTFB"
+        resp = super().getresponse()  # type: ignore[misc]
+        start = getattr(self, "_ttfb_start", None)
+        if start is not None:
+            self._timings.ttfb_ms = _ms(start)
+        self._timings.failed_at = None
+        return resp
+
+
+class _TimedHTTPConnection(_TimedConnectionMixin, http.client.HTTPConnection):
+    def __init__(self, host: str, *args: Any, timings: StageTimings, **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._timings = timings
+        self._ttfb_start = None
+
+    def connect(self) -> None:
+        _connect_tcp_timed(self, self._timings, is_https=False)
+        self._timings.failed_at = "TTFB"
+
+
+class _TimedHTTPSConnection(_TimedConnectionMixin, http.client.HTTPSConnection):
+    def __init__(self, host: str, *args: Any, timings: StageTimings, **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._timings = timings
+        self._ttfb_start = None
+
+    def connect(self) -> None:
+        _connect_tcp_timed(self, self._timings, is_https=True)
+        self._timings.failed_at = "TLS"
+        server_hostname = self._tunnel_host or self.host
+        tls_start = time.monotonic()
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        except BaseException:
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            raise
+        self._timings.tls_ms = _ms(tls_start)
+        self._timings.tls_proto = self.sock.version()
+        self._timings.failed_at = "TTFB"
+
+
+class _TimedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, timings: StageTimings, debuglevel: int = 0) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self._timings = timings
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            lambda host, **kwargs: _TimedHTTPConnection(host, timings=self._timings, **kwargs),
+            req,
+        )
+
+
+class _TimedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, timings: StageTimings, context: ssl.SSLContext | None = None, debuglevel: int = 0) -> None:
+        super().__init__(debuglevel=debuglevel, context=context)
+        self._timings = timings
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            lambda host, **kwargs: _TimedHTTPSConnection(host, timings=self._timings, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
 def check_once(t: Target, user_agent: str) -> Result:
     headers = {"User-Agent": user_agent, **t.headers}
     req = urllib.request.Request(t.full_url(), data=t.body, headers=headers, method=t.method)
+    timings = StageTimings(is_https=t.url.lower().startswith("https://"))
 
-    handlers: list[urllib.request.BaseHandler] = []
     ctx = ssl.create_default_context()
     if not t.verify_ssl:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    handlers: list[urllib.request.BaseHandler] = [
+        _TimedHTTPHandler(timings),
+        _TimedHTTPSHandler(timings, context=ctx),
+    ]
     if not t.follow_redirects:
         handlers.append(_NoRedirect())
     opener = urllib.request.build_opener(*handlers)
@@ -455,9 +643,14 @@ def check_once(t: Target, user_agent: str) -> Result:
         with opener.open(req, timeout=t.timeout) as resp:
             status = resp.status
             if t.expected_body_contains is not None:
+                timings.failed_at = "TRANSFER"
+                tr_start = time.monotonic()
                 body = resp.read(2 * 1024 * 1024)
+                timings.transfer_ms = _ms(tr_start)
+                timings.failed_at = None
     except urllib.error.HTTPError as exc:  # non-2xx: still a valid HTTP response
         status = exc.code
+        timings.failed_at = None
         if status == 429:
             retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
         if t.expected_body_contains is not None:
@@ -471,33 +664,46 @@ def check_once(t: Target, user_agent: str) -> Result:
         # response are raised as they are. That tells the two phases apart.
         reason = exc.reason
         kind = classify_exception(reason, connect_phase=True)
+        fail_stage = timings.failed_at or _infer_stage_from_kind(kind)
         if kind == "connect_timeout":
-            return Result(t, False, None, _ms(start), f"connect timeout after {t.timeout:g}s", kind=kind)
-        return Result(t, False, None, _ms(start), f"connection error: {reason}", kind=kind)
+            return Result(t, False, None, _ms(start), f"connect timeout after {t.timeout:g}s",
+                          kind=kind, fail_stage=fail_stage, timings=timings)
+        return Result(t, False, None, _ms(start), f"connection error: {reason}",
+                      kind=kind, fail_stage=fail_stage, timings=timings)
     except TimeoutError:
-        return Result(t, False, None, _ms(start), f"timeout after {t.timeout:g}s", kind="read_timeout")
+        fail_stage = timings.failed_at or "TTFB"
+        return Result(t, False, status, _ms(start), f"timeout after {t.timeout:g}s",
+                      kind="read_timeout", fail_stage=fail_stage, timings=timings)
     except (ssl.SSLError, OSError) as exc:
-        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}",
-                      kind=classify_exception(exc, connect_phase=False))
+        kind = classify_exception(exc, connect_phase=False)
+        fail_stage = timings.failed_at or _infer_stage_from_kind(kind)
+        return Result(t, False, status, _ms(start), f"{type(exc).__name__}: {exc}",
+                      kind=kind, fail_stage=fail_stage, timings=timings)
     except Exception as exc:  # defensive: never crash the whole run
         kind = "reset" if "RemoteDisconnected" in type(exc).__name__ or "BadStatusLine" in type(exc).__name__ else "other"
-        return Result(t, False, None, _ms(start), f"{type(exc).__name__}: {exc}", kind=kind)
+        fail_stage = timings.failed_at or _infer_stage_from_kind(kind)
+        return Result(t, False, status, _ms(start), f"{type(exc).__name__}: {exc}",
+                      kind=kind, fail_stage=fail_stage, timings=timings)
 
     elapsed = _ms(start)
     if status == 429 and not _status_ok(status, t.expected_status):
         # The server is alive but throttling us. Whether that counts as up is
         # decided in check() after retries.
         return Result(t, False, status, elapsed, "rate limited (HTTP 429)",
-                      rate_limited=True, retry_after=retry_after, kind="rate_limited")
+                      rate_limited=True, retry_after=retry_after, kind="rate_limited",
+                      fail_stage="HTTP", timings=timings)
     if not _status_ok(status, t.expected_status):
-        return Result(t, False, status, elapsed, f"unexpected status {status}", kind="http")
+        return Result(t, False, status, elapsed, f"unexpected status {status}",
+                      kind="http", fail_stage="HTTP", timings=timings)
     if t.expected_body_contains is not None:
         text = body.decode("utf-8", errors="replace")
         if t.expected_body_contains not in text:
-            return Result(t, False, status, elapsed, "expected text not found in response body", kind="content")
+            return Result(t, False, status, elapsed, "expected text not found in response body",
+                          kind="content", fail_stage="BODY", timings=timings)
     if t.max_response_ms is not None and elapsed > t.max_response_ms:
-        return Result(t, False, status, elapsed, f"slow response: {elapsed}ms > {t.max_response_ms}ms", kind="slow")
-    return Result(t, True, status, elapsed)
+        return Result(t, False, status, elapsed, f"slow response: {elapsed}ms > {t.max_response_ms}ms",
+                      kind="slow", fail_stage="SLOW", timings=timings)
+    return Result(t, True, status, elapsed, timings=timings)
 
 
 def _ms(start: float) -> int:
@@ -540,6 +746,7 @@ def check(t: Target, user_agent: str) -> Result:
     if result.rate_limited and t.treat_429_as == "up":
         # Still 429 after retries: the service answered, it is just throttling.
         result.ok = True
+        result.fail_stage = ""
     return result
 
 
@@ -559,6 +766,7 @@ def recheck(r: Result, user_agent: str) -> Result:
     again.history = history
     if again.rate_limited and r.target.treat_429_as == "up":
         again.ok = True
+        again.fail_stage = ""
     return again
 
 
@@ -568,6 +776,7 @@ def check_recovery(t: Target, user_agent: str) -> Result:
     r.attempts = 1
     if r.rate_limited and t.treat_429_as == "up":
         r.ok = True
+        r.fail_stage = ""
     return r
 
 
@@ -608,7 +817,7 @@ def probe_host(t: Target, timeout: float = PROBE_TIMEOUT) -> Probe:
         return Probe(port, "fail", "skipped", detail=f"{type(exc).__name__}: {exc}")
     ips: list[str] = []
     for info in infos:
-        REDACT.add(info[4][0])  # resolved IPs are as sensitive as the hostname
+        _redact_ip_and_subnet(info[4][0])  # resolved IPs/subnets are as sensitive as the hostname
         if info[4][0] not in ips:
             ips.append(info[4][0])
 
@@ -665,7 +874,10 @@ def diagnose(r: Result, probe: Probe | None = None) -> tuple[str, list[str]]:
     verdict = "❓ 원인 불명"
 
     if r.status is not None:
-        if r.status in _GATEWAY_STATUS:
+        if r.fail_stage == "TRANSFER":
+            verdict = "⚙️ 응답 본문 전송 중단"
+            evidence.append(f"HTTP {r.status} 헤더 수신 후 본문 전송 중 실패 ({r.error})")
+        elif r.status in _GATEWAY_STATUS:
             verdict, why = _GATEWAY_STATUS[r.status]
             evidence.append(why)
         elif kind == "content":
@@ -687,7 +899,9 @@ def diagnose(r: Result, probe: Probe | None = None) -> tuple[str, list[str]]:
             evidence.append(f"응답 시간 {r.elapsed_ms}ms")
     else:
         label = FAILURE_KINDS.get(kind, kind)
-        if kind in _TIMEOUT_KINDS:
+        if r.fail_stage == "TLS" and kind == "connect_timeout":
+            evidence.append(f"HTTP 요청: TLS 협상 중 {t.timeout:g}초 타임아웃")
+        elif kind in _TIMEOUT_KINDS:
             phase = "연결 단계" if kind == "connect_timeout" else "연결 후 응답 대기 중"
             evidence.append(f"HTTP 요청: {phase} {t.timeout:g}초 타임아웃")
         elif kind != "other":
@@ -709,6 +923,13 @@ def diagnose(r: Result, probe: Probe | None = None) -> tuple[str, list[str]]:
 
         if kind == "dns" or (probe and probe.dns == "fail"):
             verdict = "🌐 DNS 문제"
+        elif r.fail_stage == "TLS" and kind == "connect_timeout":
+            verdict = "🔒 TLS 핸드셰이크 지연/실패"
+            if r.timings and r.timings.tcp_ms is not None:
+                evidence.append(f"TCP 연결 성공({r.timings.tcp_ms}ms) 후 TLS 협상 중 타임아웃")
+        elif r.fail_stage == "TRANSFER":
+            verdict = "⚙️ 응답 본문 전송 중단"
+            evidence.append("응답 헤더 수신 후 본문 전송 중 실패")
         elif kind == "ssl":
             verdict = "🔒 TLS/인증서 오류"
         elif tcp == "refused" or (not tcp and kind == "refused"):
@@ -727,6 +948,20 @@ def diagnose(r: Result, probe: Probe | None = None) -> tuple[str, list[str]]:
             verdict = "🐢 응답 지연"
         if r.elapsed_ms is not None and kind not in _TIMEOUT_KINDS | {"refused", "dns"}:
             evidence.append(f"실패까지 {r.elapsed_ms}ms")
+
+    if r.timings is not None:
+        stage_parts = []
+        for s_name, s_val in (
+            ("DNS", r.timings.dns_ms),
+            ("TCP", r.timings.tcp_ms),
+            ("TLS", r.timings.tls_ms),
+            ("TTFB", r.timings.ttfb_ms),
+            ("전송", r.timings.transfer_ms),
+        ):
+            if s_val is not None:
+                stage_parts.append(f"{s_name} {s_val}ms")
+        if stage_parts:
+            evidence.append("구간: " + " → ".join(stage_parts))
 
     # The pattern over the attempts often says more than the last one.
     if len(history) > 1:
@@ -921,6 +1156,202 @@ def _secs(ms: int) -> str:
     return f"{max(ms, 100) / 1000:.1f}".removesuffix(".0") + "s"
 
 
+def _fmt_stage_ms(ms: int) -> str:
+    if ms < 1000:
+        return f"{ms}ms"
+    return f"{ms / 1000:.1f}".removesuffix(".0") + "s"
+
+
+def _effective_fail_stage(r: Result) -> str:
+    if r.ok:
+        return ""
+    if r.fail_stage:
+        return r.fail_stage
+    inferred = _infer_stage_from_kind(r.kind)
+    if inferred:
+        return inferred
+    if r.status is not None:
+        return "HTTP"
+    return ""
+
+
+def _format_stage_flow(r: Result, include_ms: bool = True) -> str:
+    """Render stage-by-stage check progress up to the failing stage."""
+    stage = _effective_fail_stage(r)
+    if not stage:
+        return ""
+    is_https = r.timings.is_https if r.timings is not None else r.target.url.lower().startswith("https://")
+    base_stages = ["DNS", "TCP", "TLS", "TTFB"] if is_https else ["DNS", "TCP", "TTFB"]
+    stage_ms: dict[str, int | None] = {}
+    if include_ms and r.timings is not None:
+        stage_ms = {
+            "DNS": r.timings.dns_ms,
+            "TCP": r.timings.tcp_ms,
+            "TLS": r.timings.tls_ms,
+            "TTFB": r.timings.ttfb_ms,
+        }
+
+    parts: list[str] = []
+    for s in base_stages:
+        if s == stage:
+            if r.kind in _TIMEOUT_KINDS:
+                tag = f"({r.target.timeout:g}s 타임아웃)"
+            elif r.kind and r.kind != "other":
+                tag = f"({FAILURE_KINDS.get(r.kind, r.kind)})"
+            else:
+                tag = ""
+            parts.append(f"{s} ❌ {tag}".strip())
+            return " → ".join(parts)
+        ms = stage_ms.get(s)
+        parts.append(f"{s} {_fmt_stage_ms(ms)} ✅" if ms is not None else f"{s} ✅")
+
+    if stage == "TRANSFER":
+        parts.append("전송 ❌")
+    elif stage == "HTTP":
+        parts.append(f"HTTP ❌ ({r.status})" if r.status is not None else "HTTP ❌")
+    elif stage == "BODY":
+        parts.append("본문 ❌")
+    elif stage == "SLOW":
+        if r.target.max_response_ms is not None:
+            parts.append(f"응답지연 ⚠️ ({_fmt_stage_ms(r.target.max_response_ms)} 초과)")
+        else:
+            parts.append("응답지연 ⚠️")
+    else:
+        parts.append(f"{stage} ❌")
+    return " → ".join(parts)
+
+
+_MULTI_SUFFIXES = {
+    "go.kr", "re.kr", "co.kr", "or.kr", "ne.kr", "ac.kr", "pe.kr", "kg.kr",
+    "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "co.uk", "org.uk", "ac.uk",
+    "com.au", "net.au", "org.au",
+}
+
+
+def _primary_ip(r: Result) -> str | None:
+    ips: list[str] = []
+    if r.timings and r.timings.resolved_ips:
+        ips = r.timings.resolved_ips
+    elif r.probe and r.probe.ips:
+        ips = r.probe.ips
+    if not ips:
+        return None
+    for ip in ips:
+        try:
+            if ipaddress.ip_address(ip).version == 4:
+                return ip
+        except ValueError:
+            pass
+    return ips[0]
+
+
+def _root_domain(host: str) -> str:
+    host = host.strip().lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = [p for p in host.split(".") if p]
+    if len(labels) >= 3 and f"{labels[-2]}.{labels[-1]}" in _MULTI_SUFFIXES:
+        return ".".join(labels[-3:])
+    if len(labels) >= 2:
+        return ".".join(labels[-2:])
+    return host
+
+
+@dataclass
+class _GroupBucket:
+    key: tuple[str, str]
+    icon: str
+    label: str
+    scope: str
+    total_count: int
+    down_count: int
+    events: list[Event] = field(default_factory=list)
+
+    @property
+    def up_count(self) -> int:
+        return max(0, self.total_count - self.down_count)
+
+
+def _assign_groups(events: list[Event], all_results: list[Result]) -> list[_GroupBucket]:
+    """Group events automatically by resolved server IP, /24 subnet, or root domain."""
+    pool: dict[str, Result] = {}
+    for r in all_results:
+        pool[r.target.key] = r
+    for e in events:
+        pool[e.result.target.key] = e.result
+
+    subnet_ips: dict[str, set[str]] = {}
+    ip_counts: dict[str, int] = {}
+    event_subnet_ips: dict[str, set[str]] = {}
+    meta: dict[str, tuple[str | None, str | None, str]] = {}
+
+    for key, r in pool.items():
+        if not r.target.show_url:
+            continue
+        ip = _primary_ip(r)
+        subnet = _ip_subnet(ip) if ip else None
+        host = (urllib.parse.urlsplit(r.target.url).hostname or "").lower()
+        domain = _root_domain(host) or r.target.name
+        meta[key] = (ip, subnet, domain)
+        if ip:
+            ip_counts[ip] = ip_counts.get(ip, 0) + 1
+            if subnet:
+                subnet_ips.setdefault(subnet, set()).add(ip)
+
+    for e in events:
+        if not e.result.target.show_url:
+            continue
+        ip = _primary_ip(e.result)
+        subnet = _ip_subnet(ip) if ip else None
+        if ip and subnet:
+            event_subnet_ips.setdefault(subnet, set()).add(ip)
+
+    def spec_for(r: Result) -> tuple[tuple[str, str], str, str, str]:
+        if not r.target.show_url:
+            return (("hidden", r.target.key), "", "", "")
+        ip, subnet, domain = meta[r.target.key]
+        if ip:
+            if subnet and len(subnet_ips.get(subnet, ())) >= 2 and (
+                len(event_subnet_ips.get(subnet, ())) >= 2 or ip_counts.get(ip, 0) == 1
+            ):
+                return (("subnet", subnet), "🌐", subnet, "동일 대역")
+            return (("ip", ip), "🖥️", ip, "동일 서버")
+        return (("domain", domain), "🌐", domain, "동일 도메인")
+
+    group_totals: dict[tuple[str, str], int] = {}
+    group_downs: dict[tuple[str, str], int] = {}
+    for r in pool.values():
+        gkey = spec_for(r)[0]
+        group_totals[gkey] = group_totals.get(gkey, 0) + 1
+        if not r.ok:
+            group_downs[gkey] = group_downs.get(gkey, 0) + 1
+
+    buckets: dict[tuple[str, str], _GroupBucket] = {}
+    ordered: list[_GroupBucket] = []
+    for e in events:
+        gkey, icon, label, scope = spec_for(e.result)
+        bucket = buckets.get(gkey)
+        if bucket is None:
+            bucket = _GroupBucket(
+                key=gkey,
+                icon=icon,
+                label=label,
+                scope=scope,
+                total_count=group_totals.get(gkey, 1),
+                down_count=group_downs.get(gkey, 0),
+            )
+            buckets[gkey] = bucket
+            ordered.append(bucket)
+        bucket.events.append(e)
+    return ordered
+
+
 def _row(r: Result, extra: str = "", detail: str = "", ms_width: int = 0) -> str:
     """One target: icon, monospace code (and response time), link, optional detail.
 
@@ -947,35 +1378,156 @@ def _duration_suffix(ev: Event, now: float) -> str:
     return ""
 
 
-def _event_row(e: Event, now: float) -> str:
+def _group_header_line(bucket: _GroupBucket) -> str:
+    if bucket.up_count == 0:
+        summary = f"{bucket.down_count}/{bucket.total_count} 전체 장애 ({bucket.scope})"
+    else:
+        summary = f"{bucket.down_count}/{bucket.total_count} 일부 장애 ({bucket.up_count}건 정상)"
+    return f"{bucket.icon} <b>{html.escape(bucket.label)}</b> · {summary}"
+
+
+def _target_card(e: Event, now: float, include_divider: bool = True) -> str:
     r = e.result
-    if r.ok:
-        extra = (" · rate limited" if r.rate_limited else "") + _duration_suffix(e, now)
-        return _row(r, extra=extra)
-    detail = _failure_detail(r) + html.escape(_duration_suffix(e, now))
-    return _row(r, detail=detail.removeprefix(" · "))
+    t = r.target
+    lines: list[str] = []
+    if include_divider:
+        lines.append("━━━━━━━━━━━━━━━━━━")
+    lines.append(f"🔴 <b>{_target_html(t)}</b>")
+    status_str = f"HTTP {r.status}" if r.status is not None else "응답 없음"
+    status_parts = [f"<code>{status_str}</code>"]
+    if r.attempts > 1:
+        att = f"시도 {r.attempts}회"
+        if r.confirmed:
+            att += " (재확인 포함)"
+        status_parts.append(att)
+    if e.kind == "still_down" and e.down_since is not None:
+        status_parts.append(f"지속 {fmt_duration(now - e.down_since)}")
+    lines.append("• 상태: " + " · ".join(status_parts))
+    flow = _format_stage_flow(r, include_ms=True)
+    if flow:
+        lines.append(f"• 구간: {html.escape(flow)}")
+    detail = _failure_detail(r)
+    if detail:
+        lines.append(f"• 원인: {detail}")
+    return "\n".join(lines)
+
+
+def _chunk_tree_cards(header_lines: list[str], item_lines: list[str], max_card_len: int) -> list[str]:
+    """Pack tree lines under header_lines, splitting cleanly across cards if needed."""
+    def render(chunk: list[str]) -> str:
+        tree = []
+        last = len(chunk) - 1
+        for i, line in enumerate(chunk):
+            branch = "└" if i == last else "├"
+            tree.append(f"  {branch} {line}")
+        return "\n".join(header_lines + tree)
+
+    cards: list[str] = []
+    cur: list[str] = []
+    for line in item_lines:
+        candidate = cur + [line]
+        if cur and len(render(candidate)) > max_card_len:
+            cards.append(render(cur))
+            cur = [line]
+        else:
+            cur = candidate
+    if cur:
+        cards.append(render(cur))
+    return cards
+
+
+def _down_group_cards(bucket: _GroupBucket, now: float, max_card_len: int) -> list[str]:
+    evs = bucket.events
+    if len(evs) == 1:
+        if bucket.total_count > 1 and bucket.icon:
+            card = "━━━━━━━━━━━━━━━━━━\n" + _group_header_line(bucket) + "\n" + _target_card(evs[0], now, include_divider=False)
+            return [card]
+        return [_target_card(evs[0], now, include_divider=True)]
+
+    signatures = {(_effective_fail_stage(e.result), _failure_detail(e.result)) for e in evs}
+    if len(signatures) == 1:
+        sample = evs[0].result
+        durations = [fmt_duration(now - e.down_since) if e.down_since is not None else "" for e in evs]
+        same_dur = (evs[0].kind == "still_down" and len(set(durations)) == 1 and durations[0])
+        header_lines = ["━━━━━━━━━━━━━━━━━━"]
+        grp_line = _group_header_line(bucket)
+        if same_dur:
+            grp_line += f" · 지속 {durations[0]}"
+        header_lines.append(grp_line)
+        flow = _format_stage_flow(sample, include_ms=False)
+        if flow:
+            header_lines.append(f"• 구간: {html.escape(flow)}")
+        detail = _failure_detail(sample)
+        if detail:
+            header_lines.append(f"• 원인: {detail}")
+        header_lines.append("• 대상:")
+        item_lines = []
+        for e, dur in zip(evs, durations):
+            r = e.result
+            code = f"HTTP {r.status}" if r.status is not None else "-"
+            line = f"{_target_html(r.target)}  (<code>{code}</code>)"
+            if e.kind == "still_down" and dur and not same_dur:
+                line += f" · 지속 {dur}"
+            item_lines.append(line)
+        return _chunk_tree_cards(header_lines, item_lines, max_card_len)
+
+    cards = ["━━━━━━━━━━━━━━━━━━\n" + _group_header_line(bucket) + "\n" + _target_card(evs[0], now, include_divider=False)]
+    for e in evs[1:]:
+        cards.append(_target_card(e, now, include_divider=False))
+    return cards
+
+
+def _recovered_line(e: Event, include_duration: bool, now: float) -> str:
+    r = e.result
+    code = f"{r.status:>3}" if r.status is not None else "  -"
+    if r.elapsed_ms is not None:
+        code = f"{code} {_secs(r.elapsed_ms)}"
+    extra = " · rate limited" if r.rate_limited else ""
+    if include_duration and e.down_since is not None:
+        extra += f" · 장애 {fmt_duration(now - e.down_since)}"
+    return f"✅ <code>{code}</code> {_target_html(r.target)}{extra}"
+
+
+def _recovered_group_cards(bucket: _GroupBucket, now: float, max_card_len: int) -> list[str]:
+    evs = bucket.events
+    if len(evs) == 1:
+        return ["━━━━━━━━━━━━━━━━━━\n" + _recovered_line(evs[0], True, now)]
+    durations = [fmt_duration(now - e.down_since) if e.down_since is not None else "" for e in evs]
+    same_dur = len(set(durations)) == 1 and bool(durations[0])
+    dur_note = f" · 장애 {durations[0]}" if same_dur else ""
+    header_lines = [
+        "━━━━━━━━━━━━━━━━━━",
+        f"{bucket.icon} <b>{html.escape(bucket.label)}</b> · {len(evs)}건 복구{dur_note}",
+    ]
+    item_lines = [_recovered_line(e, not same_dur, now) for e in evs]
+    return _chunk_tree_cards(header_lines, item_lines, max_card_len)
 
 
 # Order in which kinds appear, with (single-kind title, time label, mixed-section title).
 _KINDS = {
-    "down": ("💀 서비스 체크 비정상 감지!", "발생 시각", "💀 비정상"),
-    "still_down": ("⚠️ 서비스 체크 비정상 지속!", "확인 시각", "⚠️ 비정상 지속"),
-    "recovered": ("✅ 서비스 체크 정상 복구!", "복구 시각", "✅ 복구"),
+    "down": ("🚨 <b>서비스 장애 감지</b>", "🕒", "🚨 <b>장애 감지"),
+    "still_down": ("⚠️ <b>서비스 장애 지속</b>", "🕒", "⚠️ <b>장애 지속"),
+    "recovered": ("✅ <b>서비스 정상 복구</b>", "🕒", "✅ <b>정상 복구"),
 }
 
 
-def _pack(header: str, entries: list[tuple[str, str | None, str]], limit: int) -> list[str]:
+def _pack(header: str, entries: list[tuple[str, str | None, str]], limit: int,
+          item_sep: str = "\n") -> list[str]:
     """Join entries under a header, splitting into several messages if needed.
 
     entries are (group, group title or None, item text). A new group starts
     after a blank line (with its title, if any); items of the same group follow
-    on consecutive lines. A continuation message repeats the header with
+    separated by `item_sep`. A continuation message repeats the header with
     "(계속)" and the group title.
     """
     def piece_for(title: str | None, text: str, new_group: bool) -> str:
         if new_group:
             return "\n\n" + (f"{title}\n" if title else "") + text
-        return "\n" + text
+        return item_sep + text
+
+    def with_cont(h: str) -> str:
+        first, *rest = h.split("\n", 1)
+        return f"{first} (계속)" + (f"\n{rest[0]}" if rest else "")
 
     messages: list[str] = []
     cur, cur_group, has_items = header, None, False
@@ -983,7 +1535,7 @@ def _pack(header: str, entries: list[tuple[str, str | None, str]], limit: int) -
         piece = piece_for(title, text, not has_items or group != cur_group)
         if has_items and len(cur) + len(piece) > limit:
             messages.append(cur)
-            cur, has_items = header + " (계속)", False
+            cur, has_items = with_cont(header), False
             piece = piece_for(title, text, True)
         if len(cur) + len(piece) > limit:  # a single huge item: drop its markup and truncate
             plain = html.escape(html.unescape(re.sub(r"<[^>]+>", "", piece)), quote=False)
@@ -995,10 +1547,11 @@ def _pack(header: str, entries: list[tuple[str, str | None, str]], limit: int) -
 
 
 def build_messages(events: list[Event], now: float, run_url: str | None = None,
-                   limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+                   limit: int = TELEGRAM_MAX_LEN, all_results: list[Result] | None = None) -> list[str]:
     """One combined Telegram message per run (split only if it gets too long)."""
     if not events:
         return []
+    pool = all_results if all_results is not None else [e.result for e in events]
     by_kind: dict[str, list[Event]] = {k: [] for k in _KINDS}
     for e in events:
         by_kind[e.kind].append(e)
@@ -1007,21 +1560,34 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
     if len(kinds) == 1:
         kind = kinds[0]
         group = by_kind[kind]
-        title, time_label, _ = _KINDS[kind]
-        if kind == "down":
-            when = min((e.down_since or now) for e in group)
-        else:
-            when = now
-        header = f"{title} ({len(group)}건)\n• {time_label}: {fmt_time(when)}"
-        return _pack(header, [(kind, None, _event_row(e, now)) for e in group], limit)
+        title, time_icon, _ = _KINDS[kind]
+        when = min((e.down_since or now) for e in group) if kind == "down" else now
+        header = f"{title} ({len(group)}건)\n{time_icon} {fmt_time(when)}"
+        max_card_len = max(limit - len(header) - 24, 100)
+        entries: list[tuple[str, str | None, str]] = []
+        for bucket in _assign_groups(group, pool):
+            cards = (
+                _recovered_group_cards(bucket, now, max_card_len)
+                if kind == "recovered"
+                else _down_group_cards(bucket, now, max_card_len)
+            )
+            entries.extend((kind, None, c) for c in cards)
+        return _pack(header, entries, limit, item_sep="\n\n")
 
-    header = f"📋 서비스 체크 결과 ({fmt_time(now)})"
+    header = f"📋 <b>서비스 체크 결과</b>\n🕒 {fmt_time(now)}"
     entries = []
     for kind in kinds:
         group = by_kind[kind]
-        section = f"{_KINDS[kind][2]} ({len(group)}건)"
-        entries += [(kind, section, _event_row(e, now)) for e in group]
-    return _pack(header, entries, limit)
+        section = f"{_KINDS[kind][2]} ({len(group)}건)</b>"
+        max_card_len = max(limit - len(header) - len(section) - 24, 100)
+        for bucket in _assign_groups(group, pool):
+            cards = (
+                _recovered_group_cards(bucket, now, max_card_len)
+                if kind == "recovered"
+                else _down_group_cards(bucket, now, max_card_len)
+            )
+            entries.extend((kind, section, c) for c in cards)
+    return _pack(header, entries, limit, item_sep="\n\n")
 
 
 # --------------------------------------------------------------------------
@@ -1067,6 +1633,14 @@ def mark_summary_sent(state: dict[str, Any], key: str) -> None:
     state["summary_sent"] = (sent + [key])[-20:]
 
 
+def _summary_detail(r: Result) -> str:
+    detail = _failure_detail(r)
+    stage = _effective_fail_stage(r)
+    if stage:
+        return f"[{html.escape(stage)}] {detail}" if detail else f"[{html.escape(stage)}]"
+    return detail
+
+
 def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
     """Status of every target: failed ones first (bold), then the healthy ones."""
     total = len(results)
@@ -1077,7 +1651,7 @@ def build_summary(results: list[Result], now: float, limit: int = TELEGRAM_MAX_L
         title = f"⚠️ 서비스 체크 상태: 비정상 {total - up}건 ({up}/{total} 정상)"
     header = f"{title}\n• 확인 시각: {fmt_time(now)}"
     ms_width = max([len(_secs(r.elapsed_ms)) for r in results if r.ok] or [1])
-    entries = [("down", None, _row(r, detail=_failure_detail(r), ms_width=ms_width))
+    entries = [("down", None, _row(r, detail=_summary_detail(r), ms_width=ms_width))
                for r in results if not r.ok]
     entries += [("up", None, _row(r, extra=" · rate limited" if r.rate_limited else "", ms_width=ms_width))
                 for r in results if r.ok]
@@ -1265,6 +1839,8 @@ def build_report(results: list[Result], events: list[Event], state: dict[str, An
             "attempts": r.attempts,
             "error": (r.error or None) if not r.ok else None,
             "failure_kind": (r.kind or None) if not r.ok else None,
+            "fail_stage": (_effective_fail_stage(r) or None) if not r.ok else None,
+            "timings": _timings_report(r.timings),
             "cause": (r.cause or None) if not r.ok else None,
             "cause_evidence": (r.evidence or None) if not r.ok else None,
             "attempt_kinds": (list(r.history) or None) if not r.ok and r.history else None,
@@ -1291,6 +1867,20 @@ def _probe_report(p: Probe | None) -> dict[str, Any] | None:
     if p is None:
         return None
     return {"dns": p.dns, "tcp": p.tcp, "tcp_ms": p.tcp_ms, "port": p.port, "resolved_ips": p.ips or None}
+
+
+def _timings_report(t: StageTimings | None) -> dict[str, Any] | None:
+    if t is None:
+        return None
+    return {
+        "dns_ms": t.dns_ms,
+        "tcp_ms": t.tcp_ms,
+        "tls_ms": t.tls_ms,
+        "ttfb_ms": t.ttfb_ms,
+        "transfer_ms": t.transfer_ms,
+        "tls_proto": t.tls_proto,
+        "resolved_ips": t.resolved_ips or None,
+    }
 
 
 def _iso(ts: float | None) -> str | None:
@@ -1484,10 +2074,12 @@ def main(argv: list[str] | None = None) -> int:
             log(f"  [UP]   {r.target.name}: HTTP {r.status} in {r.elapsed_ms}ms (attempts: {r.attempts}{note})")
         else:
             # Error details may include hostnames; REDACT removes known values.
-            log(f"  [DOWN] {r.target.name}: {r.error} (attempts: {r.attempts}) -> {r.cause}")
+            stage = _effective_fail_stage(r)
+            stage_tag = f"[{stage}] " if stage else ""
+            log(f"  [DOWN] {r.target.name}: {stage_tag}{r.error} (attempts: {r.attempts}) -> {r.cause}")
 
     events = apply_results(state, results, now)
-    messages = build_messages(events, now, run_url)
+    messages = build_messages(events, now, run_url, all_results=results)
 
     try:
         summary_hours = parse_summary_hours(os.environ.get("SUMMARY_HOURS"))
@@ -1588,7 +2180,10 @@ def main(argv: list[str] | None = None) -> int:
                         log(f"  [RECOVERED] {t.name}: HTTP 429 rate limited, counted as up")
                     else:
                         log(f"  [RECOVERED] {t.name}: HTTP {r.status} in {r.elapsed_ms}ms")
-                rec_messages = build_messages(rec_events, watch_now, run_url)
+                watch_results = list(results)
+                for idx, r in recovered:
+                    watch_results[idx] = r
+                rec_messages = build_messages(rec_events, watch_now, run_url, all_results=watch_results)
                 if deliver(rec_messages):
                     for idx, r in recovered:
                         results[idx] = r

@@ -317,6 +317,16 @@ class SummaryTests(Base):
                                '<b>💀 <code>  -    -</code> <a href="https://b.example/">b.example</a>\n'
                                "   timeout after 15s</b>\n\n"
                                '✅ <code>200 0.2s</code> <a href="https://a.example/">a.example</a>'])
+
+    def test_summary_message_includes_fail_stage(self):
+        a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            bad = hc.build_summary([
+                hc.Result(a, True, 200, 182, "", 1),
+                hc.Result(b, False, None, 15000, "timeout after 15s", 3, kind="read_timeout",
+                          fail_stage="TTFB", cause="🐢 응답 지연 (서버는 켜져 있음)"),
+            ], self.T9)
+        self.assertIn("[TTFB] 🐢 응답 지연 (서버는 켜져 있음) · 응답 대기 타임아웃", bad[0])
     def _run_main(self, d, extra_env, argv=()):
         cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "ok", "url": self.base + "/ok"}]})
         env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42", **extra_env}
@@ -422,24 +432,41 @@ class OutputTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             msgs = hc.build_messages(events, self.T0)
         self.assertEqual(msgs, [
-            "💀 서비스 체크 비정상 감지! (2건)\n"
-            "• 발생 시각: 2026-11-28 10:30:25\n"
+            "🚨 <b>서비스 장애 감지</b> (2건)\n"
+            "🕒 2026-11-28 10:30:25\n"
             "\n"
-            '<b>💀 <code>503</code> <a href="https://a.example/health?x=1">a.example/health?x=1</a></b>\n'
-            '<b>💀 <code>  -</code> <a href="https://b.example/">b.example</a>\n'
-            "   timeout after 15s</b>"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '🔴 <b><a href="https://a.example/health?x=1">a.example/health?x=1</a></b>\n'
+            "• 상태: <code>HTTP 503</code> · 시도 3회\n"
+            "• 구간: DNS ✅ → TCP ✅ → TLS ✅ → TTFB ✅ → HTTP ❌ (503)\n"
+            "\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '🔴 <b><a href="https://b.example/">b.example</a></b>\n'
+            "• 상태: <code>응답 없음</code> · 시도 3회\n"
+            "• 원인: timeout after 15s"
         ])
+
     def test_recovered_only_and_still_down_only(self):
         a, = self.targets([{"name": "a", "url": "https://a.example/"}])
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             ok = hc.build_messages([self._ev("recovered", a, 200, down_since=self.T0)], self.T0 + 7200)
             still = hc.build_messages([self._ev("still_down", a, 502, "unexpected status 502", self.T0)],
                                       self.T0 + 3600)
-        self.assertEqual(ok, ["✅ 서비스 체크 정상 복구! (1건)\n• 복구 시각: 2026-11-28 12:30:25\n\n"
-                              '✅ <code>200</code> <a href="https://a.example/">a.example</a> · 장애 시간: 2시간'])
-        self.assertEqual(still, ["⚠️ 서비스 체크 비정상 지속! (1건)\n• 확인 시각: 2026-11-28 11:30:25\n\n"
-                                 '<b>💀 <code>502</code> <a href="https://a.example/">a.example</a>\n'
-                                 "   지속 시간: 1시간</b>"])
+        self.assertEqual(ok, [
+            "✅ <b>서비스 정상 복구</b> (1건)\n"
+            "🕒 2026-11-28 12:30:25\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '✅ <code>200 0.1s</code> <a href="https://a.example/">a.example</a> · 장애 2시간'
+        ])
+        self.assertEqual(still, [
+            "⚠️ <b>서비스 장애 지속</b> (1건)\n"
+            "🕒 2026-11-28 11:30:25\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '🔴 <b><a href="https://a.example/">a.example</a></b>\n'
+            "• 상태: <code>HTTP 502</code> · 시도 3회 · 지속 1시간\n"
+            "• 구간: DNS ✅ → TCP ✅ → TLS ✅ → TTFB ✅ → HTTP ❌ (502)"
+        ])
+
     def test_mixed_run(self):
         a, b = self.targets([{"name": "a", "url": "https://a.example/"}, {"name": "b", "url": "https://b.example/"}])
         now = self.T0 + 2 * 3600 + 405  # 12:37:10 KST
@@ -448,23 +475,30 @@ class OutputTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             msgs = hc.build_messages(events, now)
         self.assertEqual(msgs, [
-            "📋 서비스 체크 결과 (2026-11-28 12:37:10)\n"
+            "📋 <b>서비스 체크 결과</b>\n"
+            "🕒 2026-11-28 12:37:10\n"
             "\n"
-            "💀 비정상 (1건)\n"
-            '<b>💀 <code>502</code> <a href="https://a.example/">a.example</a></b>\n'
+            "🚨 <b>장애 감지 (1건)</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '🔴 <b><a href="https://a.example/">a.example</a></b>\n'
+            "• 상태: <code>HTTP 502</code> · 시도 3회\n"
+            "• 구간: DNS ✅ → TCP ✅ → TLS ✅ → TTFB ✅ → HTTP ❌ (502)\n"
             "\n"
-            "✅ 복구 (1건)\n"
-            '✅ <code>200</code> <a href="https://b.example/">b.example</a> · 장애 시간: 2시간'
+            "✅ <b>정상 복구 (1건)</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            '✅ <code>200 0.1s</code> <a href="https://b.example/">b.example</a> · 장애 2시간'
         ])
+
     def test_long_message_is_split(self):
         targets = self.targets([{"name": f"t{i}", "url": f"https://host{i}.example/" + "p" * 80} for i in range(60)])
         events = [self._ev("down", t, 503, "unexpected status 503", self.T0) for t in targets]
         msgs = hc.build_messages(events, self.T0)
         self.assertGreater(len(msgs), 1)
         self.assertTrue(all(len(m) <= hc.TELEGRAM_MAX_LEN for m in msgs))
-        self.assertTrue(msgs[1].startswith("💀 서비스 체크 비정상 감지! (60건)\n• 발생 시각:"))
+        self.assertTrue(msgs[1].startswith("🚨 <b>서비스 장애 감지</b> (60건) (계속)\n🕒"))
         for m in msgs:  # every part is valid HTML on its own
             self.assertEqual(m.count("<b>"), m.count("</b>"))
+            self.assertEqual(m.count("<code>"), m.count("</code>"))
         self.assertIn("(계속)", msgs[1])
         joined = "\n".join(msgs)
         for i in range(60):
@@ -475,17 +509,21 @@ class OutputTests(Base):
         a, b, c = self.targets([{"name": n, "url": f"https://{n}.example/"} for n in "abc"])
         events = [self._ev("down", a, 500, "unexpected status 500", 0), self._ev("down", b, 500, "unexpected status 500", 0),
                   self._ev("recovered", c, 200, down_since=0)]
-        msgs = hc.build_messages(events, 0, limit=150)
+        msgs = hc.build_messages(events, 0, limit=350)
         self.assertGreater(len(msgs), 1)
-        self.assertTrue(all(len(m) <= 150 for m in msgs))
+        self.assertTrue(all(len(m) <= 350 for m in msgs))
+        for m in msgs:
+            self.assertEqual(m.count("<b>"), m.count("</b>"))
         for m in msgs[1:]:
             self.assertIn("(계속)", m.splitlines()[0])
-            self.assertRegex(m.splitlines()[2], r"^(💀 비정상|✅ 복구) \(\d건\)$")
+            self.assertRegex(m.splitlines()[3], r"^(🚨 <b>장애 감지|✅ <b>정상 복구) \(\d건\)</b>$")
 
     def test_extra_reason_and_escaping(self):
         t = self.targets([{"name": "<api>", "url": "https://svc.example/?a=1&b=2", "show_url": False}])[0]
         msg = hc.build_messages([self._ev("down", t, 200, "expected text not found in response body", 0)], 0)[0]
-        self.assertIn("<code>200</code> &lt;api&gt;\n   expected text not found in response body", msg)
+        self.assertIn("🔴 <b>&lt;api&gt;</b>", msg)
+        self.assertIn("• 상태: <code>HTTP 200</code>", msg)
+        self.assertIn("• 원인: expected text not found in response body", msg)
         self.assertNotIn("svc.example", msg)
         t2 = self.targets([{"name": "x", "url": "https://svc.example/?a=1&b=2"}])[0]
         msg = hc.build_messages([self._ev("down", t2, 500, "unexpected status 500", 0)], 0)[0]
@@ -503,7 +541,7 @@ class OutputTests(Base):
             code = hc.main(["--dry-run", "--state", state])
             printed = "".join(c.args[0] for c in out.write.call_args_list)
             self.assertEqual(code, 0)
-            self.assertIn("서비스 체크 비정상 감지", printed)
+            self.assertIn("서비스 장애 감지", printed)
             # On GitHub Actions the only lines allowed to carry the host are
             # ::add-mask:: commands, which the runner consumes instead of displaying.
             leaked = [line for line in printed.splitlines()
@@ -794,20 +832,20 @@ class DiagnosisTests(Base):
         self.assertEqual(code, 0)
         self.assertEqual(Handler.flaky503_calls, 2)
         sleep.assert_any_call(30.0)
-        self.assertNotIn("서비스 체크 비정상 감지", printed)
+        self.assertNotIn("서비스 장애 감지", printed)
         self.assertIn("passed on re-check", printed)
 
     def test_recheck_fails_alert_has_cause(self):
         code, printed, _ = self._run_main({"defaults": {"retries": 0, "confirm_delay": 30},
                                            "targets": [{"name": "g", "url": self.base + "/gateway"}]})
         self.assertEqual(code, 0)
-        self.assertIn("서비스 체크 비정상 감지", printed)
-        # The alert is one short line: cause and what was seen, no evidence list.
-        self.assertIn("<code>502</code>", printed)
-        self.assertIn("   ⚙️ 애플리케이션 다운 추정</b>", printed)
-        self.assertNotIn("원인 :", printed)
+        self.assertIn("서비스 장애 감지", printed)
+        # The alert shows cause and stage flow, not raw evidence list.
+        self.assertIn("• 상태: <code>HTTP 502</code> · 시도 2회 (재확인 포함)", printed)
+        self.assertIn("• 원인: ⚙️ 애플리케이션 다운 추정", printed)
+        self.assertIn("• 구간: DNS ", printed)
+        self.assertIn("HTTP ❌ (502)", printed)
         self.assertNotIn("재확인에서도 실패", printed)
-        self.assertNotIn("시도 2회", printed)
 
     def test_diagnosed_alert_is_one_line(self):
         t, = self.targets([{"name": "a", "url": "https://a.example/"}])
@@ -816,19 +854,26 @@ class DiagnosisTests(Base):
         with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
             down = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
             still = hc.build_messages([hc.Event("still_down", r, 0)], 3600)[0]
-        self.assertEqual(down, "💀 서비스 체크 비정상 감지! (1건)\n• 발생 시각: 1970-01-01 09:00:00\n\n"
-                               '<b>💀 <code>  -</code> <a href="https://a.example/">a.example</a>\n'
-                               "   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃</b>")
-        self.assertTrue(still.endswith("   🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃 · 지속 시간: 1시간</b>"))
+        self.assertEqual(down, "🚨 <b>서비스 장애 감지</b> (1건)\n🕒 1970-01-01 09:00:00\n\n"
+                               "━━━━━━━━━━━━━━━━━━\n"
+                               '🔴 <b><a href="https://a.example/">a.example</a></b>\n'
+                               "• 상태: <code>응답 없음</code> · 시도 3회\n"
+                               "• 구간: DNS ✅ → TCP ❌ (15s 타임아웃)\n"
+                               "• 원인: 🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃")
+        self.assertIn("• 상태: <code>응답 없음</code> · 시도 3회 · 지속 1시간", still)
+        self.assertIn("• 원인: 🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃", still)
         r.status, r.kind, r.cause = 200, "content", "⚙️ 서버는 응답, 내용 이상"
         msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
-        self.assertIn("<code>200</code>", msg)
-        self.assertIn("   ⚙️ 서버는 응답, 내용 이상 · 응답 내용 불일치</b>", msg)
+        self.assertIn("<code>HTTP 200</code>", msg)
+        self.assertIn("• 구간: DNS ✅ → TCP ✅ → TLS ✅ → TTFB ✅ → 본문 ❌", msg)
+        self.assertIn("• 원인: ⚙️ 서버는 응답, 내용 이상 · 응답 내용 불일치", msg)
     def test_message_without_diagnosis_is_unchanged(self):
         t, = self.targets([{"name": "a", "url": "https://a.example/"}])
         r = hc.Result(t, False, None, 5, "timeout after 15s", 3)
         msg = hc.build_messages([hc.Event("down", r, 0)], 0)[0]
-        self.assertNotIn("원인", msg)
+        self.assertIn("• 원인: timeout after 15s", msg)
+        for icon in ("🔌", "🐢", "⚙️"):
+            self.assertNotIn(icon, msg)
 
     def test_config_validation(self):
         with self.assertRaises(hc.ConfigError):
@@ -981,8 +1026,8 @@ class RecoveryWatchTests(Base):
         self.assertEqual(sleep.call_count, 2)
         msgs = [c.args[2] for c in tg.call_args_list]
         self.assertEqual(len(msgs), 2)
-        self.assertIn("서비스 체크 비정상 감지", msgs[0])
-        self.assertIn("서비스 체크 정상 복구", msgs[1])
+        self.assertIn("서비스 장애 감지", msgs[0])
+        self.assertIn("서비스 정상 복구", msgs[1])
 
         # Initial report has both targets; recovery report has only the recovered target.
         self.assertEqual(len(reports), 2)
@@ -1018,7 +1063,7 @@ class RecoveryWatchTests(Base):
         self.assertEqual(sleep.call_count, 1)
         msgs = [c.args[2] for c in tg.call_args_list]
         self.assertEqual(len(msgs), 1)
-        self.assertIn("서비스 체크 정상 복구", msgs[0])
+        self.assertIn("서비스 정상 복구", msgs[0])
         self.assertEqual(saved["targets"][t.key]["status"], "up")
 
     def test_stays_down_stops_at_budget_without_inflating_fail_count(self):
@@ -1073,7 +1118,7 @@ class RecoveryWatchTests(Base):
         self.assertEqual(sleep.call_count, 2)
         msgs = [c.args[2] for c in tg.call_args_list]
         self.assertEqual(len(msgs), 3)
-        self.assertIn("비정상 감지! (2건)", msgs[0])
+        self.assertIn("서비스 장애 감지</b> (2건)", msgs[0])
         self.assertIn("/ra", msgs[1])
         self.assertNotIn("/rb", msgs[1])
         self.assertIn("/rb", msgs[2])
@@ -1122,6 +1167,270 @@ class RecoveryWatchTests(Base):
             self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
         self.assertEqual(tg.call_count, 2)   # down + recovered
         self.assertEqual(len(reports), 1)    # only the initial error report
+
+
+class StageTimingTests(Base):
+    """Per-stage timing capture (DNS -> TCP -> TLS -> TTFB -> TRANSFER/HTTP/BODY/SLOW)."""
+
+    def test_ok_and_body_mismatch_timings(self):
+        t = self.targets([{"name": "ok", "url": self.base + "/ok", "expected_body_contains": "ok"}])[0]
+        r = hc.check(t, "ua")
+        self.assertTrue(r.ok)
+        self.assertEqual(r.fail_stage, "")
+        self.assertIsNotNone(r.timings)
+        self.assertIsNotNone(r.timings.dns_ms)
+        self.assertIsNotNone(r.timings.tcp_ms)
+        self.assertIsNone(r.timings.tls_ms)
+        self.assertIsNotNone(r.timings.ttfb_ms)
+        self.assertIsNotNone(r.timings.transfer_ms)
+        self.assertEqual(r.timings.resolved_ips, ["127.0.0.1"])
+
+        bad_body = self.targets([{"name": "bm", "url": self.base + "/ok", "expected_body_contains": "missing"}])[0]
+        rb = hc.check(bad_body, "ua")
+        self.assertFalse(rb.ok)
+        self.assertEqual((rb.kind, rb.fail_stage), ("content", "BODY"))
+        self.assertIsNotNone(rb.timings.transfer_ms)
+
+    def test_http_and_slow_stages(self):
+        t_http = self.targets([{"name": "h", "url": self.base + "/fail"}])[0]
+        rh = hc.check(t_http, "ua")
+        self.assertEqual((rh.status, rh.kind, rh.fail_stage), (503, "http", "HTTP"))
+
+        t_slow = self.targets([{"name": "s", "url": self.base + "/ok", "max_response_ms": 1}])[0]
+        with mock.patch.object(hc, "_ms", side_effect=[0, 0, 0, 10]):
+            rs = hc.check(t_slow, "ua")
+        self.assertFalse(rs.ok)
+        self.assertEqual((rs.kind, rs.fail_stage), ("slow", "SLOW"))
+
+    def test_tcp_refused_and_ttfb_timeout_stages(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+        s.close()
+
+        t_ref = self.targets([{"name": "ref", "url": f"http://127.0.0.1:{closed_port}/", "timeout": 2}])[0]
+        rr = hc.check(t_ref, "ua")
+        self.assertEqual((rr.kind, rr.fail_stage), ("refused", "TCP"))
+        self.assertIsNotNone(rr.timings.dns_ms)
+        self.assertIsNone(rr.timings.tcp_ms)
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        open_port = listener.getsockname()[1]
+
+        t_ttfb = self.targets([{"name": "ttfb", "url": f"http://127.0.0.1:{open_port}/", "timeout": 0.4}])[0]
+        rt = hc.check(t_ttfb, "ua")
+        self.assertEqual((rt.kind, rt.fail_stage), ("read_timeout", "TTFB"))
+        self.assertIsNotNone(rt.timings.tcp_ms)
+        self.assertIsNone(rt.timings.ttfb_ms)
+
+    def test_dns_and_tls_stages_mocked(self):
+        import socket
+        import ssl
+
+        t_dns = self.targets([{"name": "d", "url": "https://nonexistent.invalid/"}])[0]
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(-2, "not known")):
+            rd = hc.check(t_dns, "ua")
+        self.assertEqual((rd.kind, rd.fail_stage), ("dns", "DNS"))
+
+        t_tls = self.targets([{"name": "tls", "url": "https://tls-fail.example/"}])[0]
+        fake_sock = mock.Mock()
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", 443))]), \
+                mock.patch("socket.socket", return_value=fake_sock), \
+                mock.patch.object(ssl.SSLContext, "wrap_socket", side_effect=ssl.SSLError("handshake failure")):
+            rtls = hc.check(t_tls, "ua")
+        self.assertEqual((rtls.kind, rtls.fail_stage), ("ssl", "TLS"))
+        self.assertIsNotNone(rtls.timings.tcp_ms)
+        self.assertIsNone(rtls.timings.tls_ms)
+        fake_sock.close.assert_called()
+
+        # TLS handshake timeout is classified as TLS stage with dedicated diagnosis
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", 443))]), \
+                mock.patch("socket.socket", return_value=fake_sock), \
+                mock.patch.object(ssl.SSLContext, "wrap_socket", side_effect=TimeoutError("timed out")):
+            rtls_to = hc.check(t_tls, "ua")
+        self.assertEqual((rtls_to.kind, rtls_to.fail_stage), ("connect_timeout", "TLS"))
+        cause, evidence = hc.diagnose(rtls_to, hc.Probe(443, "ok", "open", 10))
+        self.assertIn("TLS 핸드셰이크", cause)
+        self.assertTrue(any("TLS 협상 중 타임아웃" in e for e in evidence))
+
+    def test_rate_limit_up_clears_fail_stage(self):
+        t = self.targets([{"name": "rl", "url": self.base + "/ratelimit"}])[0]
+        with mock.patch.object(hc.time, "sleep"):
+            r = hc.check(t, "ua")
+        self.assertTrue(r.ok)
+        self.assertTrue(r.rate_limited)
+        self.assertEqual(r.fail_stage, "")
+
+    def test_report_includes_fail_stage_and_timings(self):
+        t_ok, t_bad = self.targets([
+            {"name": "ok", "url": self.base + "/ok"},
+            {"name": "bad", "url": self.base + "/fail"},
+        ])
+        results = [hc.check(t_ok, "ua"), hc.check(t_bad, "ua")]
+        hc.explain_failures(results)
+        state = {"version": 1, "targets": {}}
+        events = hc.apply_results(state, results, 1_700_000_000)
+        payload = hc.build_report(results, events, state, 1_700_000_000, None)
+        ok_item, bad_item = payload["results"]
+        self.assertIsNone(ok_item["fail_stage"])
+        self.assertIsNotNone(ok_item["timings"])
+        self.assertEqual(ok_item["timings"]["resolved_ips"], ["127.0.0.1"])
+        self.assertEqual(bad_item["fail_stage"], "HTTP")
+        self.assertIsNotNone(bad_item["timings"]["ttfb_ms"])
+
+
+class GroupingTests(Base):
+    """Automatic grouping by server IP, /24 subnet, and root domain (Layout A)."""
+
+    T0 = 1795829425  # 2026-11-28 10:30:25 KST
+
+    def _res(self, t, ok=False, status=None, kind="connect_timeout", fail_stage="",
+             cause="🔌 서버 꺼짐 또는 네트워크 단절 추정", ips=None, elapsed=15000):
+        timings = hc.StageTimings(
+            is_https=t.url.startswith("https://"),
+            dns_ms=12 if ips else None,
+            tcp_ms=25 if (ok or fail_stage in ("TLS", "TTFB", "HTTP", "BODY")) else None,
+            tls_ms=40 if (t.url.startswith("https://") and (ok or fail_stage in ("TTFB", "HTTP", "BODY"))) else None,
+            ttfb_ms=80 if (ok or fail_stage in ("HTTP", "BODY")) else None,
+            resolved_ips=list(ips or []),
+        )
+        return hc.Result(
+            t, ok, status, elapsed, "" if ok else "err", 1 if ok else 3,
+            kind="" if ok else kind, cause="" if ok else cause,
+            fail_stage="" if ok else fail_stage, timings=timings,
+        )
+
+    def test_same_ip_consolidated_all_down(self):
+        ts = self.targets([
+            {"name": "a", "url": "https://api.example.com/health"},
+            {"name": "b", "url": "https://www.example.com/"},
+            {"name": "c", "url": "https://admin.example.com/"},
+        ])
+        results = [self._res(t, ok=False, fail_stage="TCP", ips=["203.0.113.10"]) for t in ts]
+        events = [hc.Event("down", r, self.T0) for r in results]
+        with mock.patch.dict(os.environ, {"ALERT_TIMEZONE": "Asia/Seoul"}):
+            msg = hc.build_messages(events, self.T0, all_results=results)[0]
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 3/3 전체 장애 (동일 서버)", msg)
+        self.assertIn("• 구간: DNS ✅ → TCP ❌ (15s 타임아웃)", msg)
+        self.assertIn("• 원인: 🔌 서버 꺼짐 또는 네트워크 단절 추정 · 연결 타임아웃", msg)
+        self.assertIn("├ <a href=\"https://api.example.com/health\">api.example.com/health</a>  (<code>-</code>)", msg)
+        self.assertIn("└ <a href=\"https://admin.example.com/\">admin.example.com</a>  (<code>-</code>)", msg)
+
+    def test_same_ip_mixed_causes_not_consolidated(self):
+        t1, t2 = self.targets([
+            {"name": "a", "url": "https://api.example.com/health"},
+            {"name": "b", "url": "https://admin.example.com/"},
+        ])
+        r1 = self._res(t1, ok=False, status=503, kind="http", fail_stage="HTTP",
+                       cause="⚙️ 서비스 일시 중단", ips=["203.0.113.10"])
+        r2 = self._res(t2, ok=False, status=None, kind="read_timeout", fail_stage="TTFB",
+                       cause="🐢 응답 지연 (서버는 켜져 있음)", ips=["203.0.113.10"])
+        events = [hc.Event("down", r1, self.T0), hc.Event("down", r2, self.T0)]
+        msg = hc.build_messages(events, self.T0, all_results=[r1, r2])[0]
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 2/2 전체 장애 (동일 서버)", msg)
+        self.assertIn("🔴 <b><a href=\"https://api.example.com/health\">api.example.com/health</a></b>", msg)
+        self.assertIn("🔴 <b><a href=\"https://admin.example.com/\">admin.example.com</a></b>", msg)
+        self.assertIn("HTTP ❌ (503)", msg)
+        self.assertIn("TTFB ❌ (15s 타임아웃)", msg)
+
+    def test_same_ip_partial_outage_shows_healthy_count(self):
+        ts = self.targets([
+            {"name": "a", "url": "https://api.example.com/health"},
+            {"name": "b", "url": "https://www.example.com/"},
+            {"name": "c", "url": "https://admin.example.com/"},
+        ])
+        r1 = self._res(ts[0], ok=False, status=503, kind="http", fail_stage="HTTP",
+                       cause="⚙️ 서비스 일시 중단", ips=["203.0.113.10"])
+        r2 = self._res(ts[1], ok=True, status=200, ips=["203.0.113.10"], elapsed=150)
+        r3 = self._res(ts[2], ok=True, status=200, ips=["203.0.113.10"], elapsed=180)
+        msg = hc.build_messages([hc.Event("down", r1, self.T0)], self.T0, all_results=[r1, r2, r3])[0]
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 1/3 일부 장애 (2건 정상)", msg)
+        self.assertIn("🔴 <b><a href=\"https://api.example.com/health\">api.example.com/health</a></b>", msg)
+
+    def test_same_subnet_grouping_all_and_partial(self):
+        t1, t2 = self.targets([
+            {"name": "nsinfo", "url": "https://www.nsinfo.go.kr/"},
+            {"name": "kins", "url": "https://www.kins.re.kr/"},
+        ])
+        r1 = self._res(t1, ok=False, fail_stage="TCP", ips=["210.218.197.121"])
+        r2_ok = self._res(t2, ok=True, status=200, ips=["210.218.197.132"], elapsed=120)
+        partial = hc.build_messages([hc.Event("down", r1, self.T0)], self.T0, all_results=[r1, r2_ok])[0]
+        self.assertIn("🌐 <b>210.218.197.0/24</b> · 1/2 일부 장애 (1건 정상)", partial)
+
+        r2_down = self._res(t2, ok=False, fail_stage="TCP", ips=["210.218.197.132"])
+        full = hc.build_messages([hc.Event("down", r1, self.T0), hc.Event("down", r2_down, self.T0)],
+                                 self.T0, all_results=[r1, r2_down])[0]
+        self.assertIn("🌐 <b>210.218.197.0/24</b> · 2/2 전체 장애 (동일 대역)", full)
+        self.assertIn("nsinfo.go.kr", full)
+        self.assertIn("kins.re.kr", full)
+
+    def test_dns_failure_groups_by_root_domain_with_multi_suffix(self):
+        t1, t2 = self.targets([
+            {"name": "portal", "url": "https://www.nsinfo.go.kr/"},
+            {"name": "api", "url": "https://api.nsinfo.go.kr/"},
+        ])
+        r1 = self._res(t1, ok=False, kind="dns", fail_stage="DNS", cause="🌐 DNS 문제", ips=[])
+        r2 = self._res(t2, ok=False, kind="dns", fail_stage="DNS", cause="🌐 DNS 문제", ips=[])
+        msg = hc.build_messages([hc.Event("down", r1, self.T0), hc.Event("down", r2, self.T0)],
+                                self.T0, all_results=[r1, r2])[0]
+        self.assertIn("🌐 <b>nsinfo.go.kr</b> · 2/2 전체 장애 (동일 도메인)", msg)
+        self.assertIn("• 구간: DNS ❌ (DNS 조회 실패)", msg)
+
+    def test_show_url_false_never_grouped_with_ip_or_host(self):
+        t1, t2 = self.targets([
+            {"name": "secret-a", "url": "https://secret.example.com/a", "show_url": False},
+            {"name": "secret-b", "url": "https://secret.example.com/b", "show_url": False},
+        ])
+        r1 = self._res(t1, ok=False, fail_stage="TCP", ips=["198.51.100.5"])
+        r2 = self._res(t2, ok=False, fail_stage="TCP", ips=["198.51.100.5"])
+        msg = hc.build_messages([hc.Event("down", r1, self.T0), hc.Event("down", r2, self.T0)],
+                                self.T0, all_results=[r1, r2])[0]
+        self.assertNotIn("198.51.100.5", msg)
+        self.assertNotIn("secret.example.com", msg)
+        self.assertIn("🔴 <b>secret-a</b>", msg)
+        self.assertIn("🔴 <b>secret-b</b>", msg)
+
+    def test_grouped_recovery_message(self):
+        t1, t2 = self.targets([
+            {"name": "a", "url": "https://api.example.com/health"},
+            {"name": "b", "url": "https://www.example.com/"},
+        ])
+        r1 = self._res(t1, ok=True, status=200, ips=["203.0.113.10"], elapsed=180)
+        r2 = self._res(t2, ok=True, status=200, ips=["203.0.113.10"], elapsed=220)
+        same_dur = hc.build_messages(
+            [hc.Event("recovered", r1, self.T0), hc.Event("recovered", r2, self.T0)],
+            self.T0 + 300, all_results=[r1, r2],
+        )[0]
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 2건 복구 · 장애 5분", same_dur)
+        self.assertIn("├ ✅ <code>200 0.2s</code>", same_dur)
+        self.assertIn("└ ✅ <code>200 0.2s</code>", same_dur)
+
+        diff_dur = hc.build_messages(
+            [hc.Event("recovered", r1, self.T0), hc.Event("recovered", r2, self.T0 - 600)],
+            self.T0 + 300, all_results=[r1, r2],
+        )[0]
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 2건 복구\n", diff_dur)
+        self.assertIn("· 장애 5분", diff_dur)
+        self.assertIn("· 장애 15분", diff_dur)
+
+    def test_large_consolidated_group_splits_cleanly(self):
+        ts = self.targets([{"name": f"t{i}", "url": f"https://s{i}.example.com/" + "x" * 70} for i in range(60)])
+        results = [self._res(t, ok=False, fail_stage="TCP", ips=["203.0.113.10"]) for t in ts]
+        events = [hc.Event("down", r, self.T0) for r in results]
+        msgs = hc.build_messages(events, self.T0, all_results=results)
+        self.assertGreater(len(msgs), 1)
+        for m in msgs:
+            self.assertLessEqual(len(m), hc.TELEGRAM_MAX_LEN)
+            self.assertEqual(m.count("<b>"), m.count("</b>"))
+            self.assertEqual(m.count("<code>"), m.count("</code>"))
+            self.assertIn("203.0.113.10", m)
+        joined = "\n".join(msgs)
+        for i in range(60):
+            self.assertIn(f"https://s{i}.example.com/", joined)
 
 
 if __name__ == "__main__":
