@@ -1368,16 +1368,6 @@ def _row(r: Result, extra: str = "", detail: str = "", ms_width: int = 0) -> str
     return text if r.ok else f"<b>{text}</b>"
 
 
-def _duration_suffix(ev: Event, now: float) -> str:
-    if ev.down_since is None:
-        return ""
-    if ev.kind == "recovered":
-        return f" · 장애 시간: {fmt_duration(now - ev.down_since)}"
-    if ev.kind == "still_down":
-        return f" · 지속 시간: {fmt_duration(now - ev.down_since)}"
-    return ""
-
-
 def _group_header_line(bucket: _GroupBucket) -> str:
     if bucket.up_count == 0:
         summary = f"{bucket.down_count}/{bucket.total_count} 전체 장애 ({bucket.scope})"
@@ -1477,29 +1467,24 @@ def _down_group_cards(bucket: _GroupBucket, now: float, max_card_len: int) -> li
     return cards
 
 
-def _recovered_line(e: Event, include_duration: bool, now: float) -> str:
+def _recovered_line(e: Event) -> str:
     r = e.result
     code = f"{r.status:>3}" if r.status is not None else "  -"
     if r.elapsed_ms is not None:
         code = f"{code} {_secs(r.elapsed_ms)}"
     extra = " · rate limited" if r.rate_limited else ""
-    if include_duration and e.down_since is not None:
-        extra += f" · 장애 {fmt_duration(now - e.down_since)}"
     return f"✅ <code>{code}</code> {_target_html(r.target)}{extra}"
 
 
-def _recovered_group_cards(bucket: _GroupBucket, now: float, max_card_len: int) -> list[str]:
+def _recovered_group_cards(bucket: _GroupBucket, max_card_len: int) -> list[str]:
     evs = bucket.events
     if len(evs) == 1:
-        return ["━━━━━━━━━━━━━━━━━━\n" + _recovered_line(evs[0], True, now)]
-    durations = [fmt_duration(now - e.down_since) if e.down_since is not None else "" for e in evs]
-    same_dur = len(set(durations)) == 1 and bool(durations[0])
-    dur_note = f" · 장애 {durations[0]}" if same_dur else ""
+        return ["━━━━━━━━━━━━━━━━━━\n" + _recovered_line(evs[0])]
     header_lines = [
         "━━━━━━━━━━━━━━━━━━",
-        f"{bucket.icon} <b>{html.escape(bucket.label)}</b> · {len(evs)}건 복구{dur_note}",
+        f"{bucket.icon} <b>{html.escape(bucket.label)}</b> · {len(evs)}건 복구",
     ]
-    item_lines = [_recovered_line(e, not same_dur, now) for e in evs]
+    item_lines = [_recovered_line(e) for e in evs]
     return _chunk_tree_cards(header_lines, item_lines, max_card_len)
 
 
@@ -1567,7 +1552,7 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
         entries: list[tuple[str, str | None, str]] = []
         for bucket in _assign_groups(group, pool):
             cards = (
-                _recovered_group_cards(bucket, now, max_card_len)
+                _recovered_group_cards(bucket, max_card_len)
                 if kind == "recovered"
                 else _down_group_cards(bucket, now, max_card_len)
             )
@@ -1582,7 +1567,7 @@ def build_messages(events: list[Event], now: float, run_url: str | None = None,
         max_card_len = max(limit - len(header) - len(section) - 24, 100)
         for bucket in _assign_groups(group, pool):
             cards = (
-                _recovered_group_cards(bucket, now, max_card_len)
+                _recovered_group_cards(bucket, max_card_len)
                 if kind == "recovered"
                 else _down_group_cards(bucket, now, max_card_len)
             )

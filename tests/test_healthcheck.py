@@ -456,7 +456,7 @@ class OutputTests(Base):
             "✅ <b>서비스 정상 복구</b> (1건)\n"
             "🕒 2026-11-28 12:30:25\n\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            '✅ <code>200 0.1s</code> <a href="https://a.example/">a.example</a> · 장애 2시간'
+            '✅ <code>200 0.1s</code> <a href="https://a.example/">a.example</a>'
         ])
         self.assertEqual(still, [
             "⚠️ <b>서비스 장애 지속</b> (1건)\n"
@@ -486,7 +486,7 @@ class OutputTests(Base):
             "\n"
             "✅ <b>정상 복구 (1건)</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            '✅ <code>200 0.1s</code> <a href="https://b.example/">b.example</a> · 장애 2시간'
+            '✅ <code>200 0.1s</code> <a href="https://b.example/">b.example</a>'
         ])
 
     def test_long_message_is_split(self):
@@ -1405,7 +1405,8 @@ class GroupingTests(Base):
             [hc.Event("recovered", r1, self.T0), hc.Event("recovered", r2, self.T0)],
             self.T0 + 300, all_results=[r1, r2],
         )[0]
-        self.assertIn("🖥️ <b>203.0.113.10</b> · 2건 복구 · 장애 5분", same_dur)
+        self.assertIn("🖥️ <b>203.0.113.10</b> · 2건 복구\n", same_dur)
+        self.assertNotIn("장애 ", same_dur)
         self.assertIn("├ ✅ <code>200 0.2s</code>", same_dur)
         self.assertIn("└ ✅ <code>200 0.2s</code>", same_dur)
 
@@ -1414,8 +1415,9 @@ class GroupingTests(Base):
             self.T0 + 300, all_results=[r1, r2],
         )[0]
         self.assertIn("🖥️ <b>203.0.113.10</b> · 2건 복구\n", diff_dur)
-        self.assertIn("· 장애 5분", diff_dur)
-        self.assertIn("· 장애 15분", diff_dur)
+        self.assertNotIn("장애 ", diff_dur)
+        self.assertIn("├ ✅ <code>200 0.2s</code>", diff_dur)
+        self.assertIn("└ ✅ <code>200 0.2s</code>", diff_dur)
 
     def test_large_consolidated_group_splits_cleanly(self):
         ts = self.targets([{"name": f"t{i}", "url": f"https://s{i}.example.com/" + "x" * 70} for i in range(60)])
