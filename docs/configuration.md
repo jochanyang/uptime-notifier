@@ -371,7 +371,7 @@ cron-job.org가 10분마다 부르면 09시 요약은 09:00 실행(보통 1분 �
 
 ### 요청 형식
 
-`POST REPORT_URL`, `Content-Type: application/json`, 타임아웃 15초, 실패 시 최대 3번 시도(4xx는 재시도 안 함).
+`POST REPORT_URL`, `Content-Type: application/json`, 타임아웃 15초, 실패 시 10·30·60·90초 간격으로 최대 5번 시도(4xx는 429 외 재시도 안 함, 최악 약 4.5분). 받는 쪽이 잠깐 내려가도(예: 저장소 재시작 2~3분) 그 회차 기록이 빠지지 않게 하려는 값이며, 리포트는 텔레그램 알림을 보낸 **뒤에** 전송하므로 재시도가 알림을 늦추지 않습니다. 끝내 실패하면 경고만 남기고 알림·상태 저장에는 영향이 없습니다(`scripts/healthcheck.py`의 `REPORT_RETRY_DELAYS`).
 
 ```json
 {

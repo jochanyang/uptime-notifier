@@ -1888,11 +1888,19 @@ def parse_report_headers(raw: str) -> dict[str, str]:
     return headers
 
 
+# Waits between report attempts (seconds). Long enough to ride out a short outage of the
+# receiving side (e.g. its search store restarting for an upgrade takes ~2-3 minutes),
+# so one run's results are not lost. Reports are sent after the Telegram alerts, so these
+# waits never delay an alert. Worst case: sum(delays) + attempts * timeout ≈ 4.5 minutes.
+REPORT_RETRY_DELAYS = (10, 30, 60, 90)
+
+
 def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float = 15) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     all_headers = {"Content-Type": "application/json", "User-Agent": "uptime-notifier/1.0", **headers}
     last_err = ""
-    for attempt in range(3):
+    attempts = len(REPORT_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
         req = urllib.request.Request(url, data=data, headers=all_headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -1905,8 +1913,9 @@ def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], time
                 break  # auth/payload problem: retrying won't help
         except Exception as exc:
             last_err = type(exc).__name__
-        time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"report API failed: {last_err}")
+        if attempt < attempts - 1:
+            time.sleep(REPORT_RETRY_DELAYS[attempt])
+    raise RuntimeError(f"report API failed after {attempts} attempts: {last_err}")
 
 
 # --------------------------------------------------------------------------
@@ -2108,9 +2117,10 @@ def main(argv: list[str] | None = None) -> int:
             # Telegram is the primary channel: a report failure only warns.
             warn(str(exc))
 
-    emit_report(results, events, now)
-
+    # Alerts first: the report may wait minutes on retries (REPORT_RETRY_DELAYS) and must not
+    # delay them. The report is still sent when alert delivery fails.
     sent_ok = deliver(messages)
+    emit_report(results, events, now)
     if not sent_ok:
         # Do not persist transitions we failed to announce: next run retries the alert.
         error("alerts could not be delivered; state not updated")

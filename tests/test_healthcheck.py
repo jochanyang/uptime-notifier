@@ -719,6 +719,44 @@ class ReportTests(Base):
             tg.assert_called_once()
 
 
+    def test_send_report_retries_with_backoff(self):
+        Handler.fail_counts["/report-flaky"] = 3
+        try:
+            with mock.patch.object(hc.time, "sleep") as sl:
+                hc.send_report(self.base + "/report-flaky", {}, {"x": 1})
+            self.assertEqual([c.args[0] for c in sl.call_args_list], [10, 30, 60])
+        finally:
+            Handler.fail_counts.pop("/report-flaky", None)
+
+    def test_send_report_gives_up_after_all_attempts(self):
+        Handler.fail_counts["/report-down"] = 99
+        try:
+            with mock.patch.object(hc.time, "sleep") as sl, self.assertRaises(RuntimeError) as cm:
+                hc.send_report(self.base + "/report-down", {}, {"x": 1})
+            self.assertEqual([c.args[0] for c in sl.call_args_list], list(hc.REPORT_RETRY_DELAYS))
+            self.assertEqual(Handler.fail_counts["/report-down"], 99 - (len(hc.REPORT_RETRY_DELAYS) + 1))
+            self.assertIn("HTTP 503", str(cm.exception))
+        finally:
+            Handler.fail_counts.pop("/report-down", None)
+
+    def test_send_report_does_not_retry_client_errors(self):
+        with mock.patch.object(hc.time, "sleep") as sl, self.assertRaises(RuntimeError):
+            hc.send_report(self.base + "/unauthorized", {}, {"x": 1})
+        sl.assert_not_called()
+
+    def test_report_is_sent_after_alerts(self):
+        cfg = json.dumps({"defaults": {"retries": 0, "confirm_delay": 0}, "targets": [{"name": "bad", "url": self.base + "/fail"}]})
+        env = {"TARGETS_JSON": cfg, "TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42",
+               "REPORT_URL": self.base + "/report"}
+        order: list[str] = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
+                mock.patch.object(hc, "send_report", side_effect=lambda *a, **k: order.append("report")), \
+                mock.patch.object(hc, "send_telegram", side_effect=lambda *a, **k: order.append("telegram")), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(hc.main(["--state", os.path.join(d, "s.json")]), 0)
+        self.assertEqual(order[-1], "report")
+        self.assertIn("telegram", order)
+
 
 class DiagnosisTests(Base):
     """Retry before alerting, and the cause shown in the alert."""
