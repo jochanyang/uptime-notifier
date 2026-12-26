@@ -1890,16 +1890,21 @@ def parse_report_headers(raw: str) -> dict[str, str]:
 
 # Waits between report attempts (seconds). Long enough to ride out a short outage of the
 # receiving side (e.g. its search store restarting for an upgrade takes ~2-3 minutes),
-# so one run's results are not lost. Reports are sent after the Telegram alerts, so these
-# waits never delay an alert. Worst case: sum(delays) + attempts * timeout ≈ 4.5 minutes.
+# so one run's results are not lost. Worst case: sum(delays) + attempts * timeout ≈ 4.5 minutes.
+# Used only when every target is up: the report is then the last thing the run does
+# (after alerts and state save), so the wait delays nothing.
 REPORT_RETRY_DELAYS = (10, 30, 60, 90)
+# When a target is down (the receiver may be down with it) or during the recovery watch,
+# keep retries short so the watch budget and the job timeout are not eaten by the report.
+REPORT_RETRY_DELAYS_QUICK = (2, 4)
 
 
-def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float = 15) -> None:
+def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float = 15,
+                delays: tuple[float, ...] = REPORT_RETRY_DELAYS) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     all_headers = {"Content-Type": "application/json", "User-Agent": "uptime-notifier/1.0", **headers}
     last_err = ""
-    attempts = len(REPORT_RETRY_DELAYS) + 1
+    attempts = len(delays) + 1
     for attempt in range(attempts):
         req = urllib.request.Request(url, data=data, headers=all_headers, method="POST")
         try:
@@ -1914,7 +1919,7 @@ def send_report(url: str, headers: dict[str, str], payload: dict[str, Any], time
         except Exception as exc:
             last_err = type(exc).__name__
         if attempt < attempts - 1:
-            time.sleep(REPORT_RETRY_DELAYS[attempt])
+            time.sleep(delays[attempt])
     raise RuntimeError(f"report API failed after {attempts} attempts: {last_err}")
 
 
@@ -2097,7 +2102,8 @@ def main(argv: list[str] | None = None) -> int:
 
     cached_runner: dict[str, Any] | None = None
 
-    def emit_report(rep_results: list[Result], rep_events: list[Event], rep_now: float) -> None:
+    def emit_report(rep_results: list[Result], rep_events: list[Event], rep_now: float,
+                    quick: bool = True) -> None:
         nonlocal cached_runner
         if not report_url or not should_report(report_mode, rep_results):
             return
@@ -2111,17 +2117,21 @@ def main(argv: list[str] | None = None) -> int:
             return
         try:
             headers = parse_report_headers(os.environ.get("REPORT_HEADERS", ""))
-            send_report(report_url, headers, payload)
+            send_report(report_url, headers, payload,
+                        delays=REPORT_RETRY_DELAYS_QUICK if quick else REPORT_RETRY_DELAYS)
             log(f"Report sent ({report_mode}).")
         except Exception as exc:
             # Telegram is the primary channel: a report failure only warns.
             warn(str(exc))
 
-    # Alerts first: the report may wait minutes on retries (REPORT_RETRY_DELAYS) and must not
-    # delay them. The report is still sent when alert delivery fails.
+    # Alerts and state first, report last: with every target up the report may wait minutes on
+    # retries (REPORT_RETRY_DELAYS) and must delay neither an alert nor the state save (a run
+    # killed mid-wait must not re-send alerts next time). With a target down, retry quickly
+    # so the recovery watch below keeps its budget. Sent even when alert delivery fails.
+    any_down = any((state["targets"].get(t.key) or {}).get("status") == "down" for t in targets)
     sent_ok = deliver(messages)
-    emit_report(results, events, now)
     if not sent_ok:
+        emit_report(results, events, now, quick=True)
         # Do not persist transitions we failed to announce: next run retries the alert.
         error("alerts could not be delivered; state not updated")
         write_summary(results, [])
@@ -2130,6 +2140,7 @@ def main(argv: list[str] | None = None) -> int:
     if summary_slot:
         mark_summary_sent(state, summary_slot)
     save_state(args.state, state)
+    emit_report(results, events, now, quick=any_down)
 
     all_events = list(events)
     watch_seconds, watch_interval = _recovery_watch_config()
